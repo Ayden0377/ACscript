@@ -1,0 +1,47 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Compile dylib
+        run: |
+          mkdir -p build
+          xcrun -sdk iphoneos clang++ \
+            -target arm64-apple-ios14.0 \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -install_name "@executable_path/libACscript.dylib" \
+            -framework Foundation \
+            -framework UIKit \
+            src/ACscript.mm \
+            -o build/libACscript.dylib
+
+      - name: Fake-sign
+        run: |
+          brew install ldid
+          ldid -S build/libACscript.dylib
+
+      - name: Show result
+        run: |
+          file build/libACscript.dylib
+          ls -la build/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libACscript
+          path: build/libACscript.dylib
+          retention-days: 30
