@@ -1,5 +1,4 @@
 // ACscript.mm — scout dylib avec overlay de log a l'ecran.
-// Panneau noir en haut affiche les logs en direct, pas besoin de fouiller.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -8,6 +7,7 @@
 static NSMutableArray<NSString*>* g_lines = nil;
 static UILabel*                    g_label = nil;
 static UIWindow*                   g_win   = nil;
+static NSLock*                     g_lock  = nil;
 
 static void ACLog(NSString* fmt, ...) {
     va_list args;
@@ -15,20 +15,22 @@ static void ACLog(NSString* fmt, ...) {
     NSString* msg = [[NSString alloc] initWithFormat:fmt arguments:args];
     va_end(args);
 
-    NSString* line = [NSString stringWithFormat:@"%@", msg];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_lock = [NSLock new];
+        g_lines = [NSMutableArray array];
+    });
 
-    @synchronized([ACLog class]) {
-        if (!g_lines) g_lines = [NSMutableArray array];
-        [g_lines addObject:line];
-        while (g_lines.count > 25) [g_lines removeObjectAtIndex:0];
-    }
+    [g_lock lock];
+    [g_lines addObject:msg];
+    while (g_lines.count > 25) [g_lines removeObjectAtIndex:0];
+    [g_lock unlock];
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_label) {
-            NSString* joined;
-            @synchronized([ACLog class]) {
-                joined = [g_lines componentsJoinedByString:@"\n"];
-            }
+            [g_lock lock];
+            NSString* joined = [g_lines componentsJoinedByString:@"\n"];
+            [g_lock unlock];
             g_label.text = joined;
         }
     });
