@@ -27,6 +27,7 @@ jobs:
             -install_name "@executable_path/libACscript.dylib" \
             -framework Foundation \
             -framework UIKit \
+            -framework JavaScriptCore \
             src/ACscript.mm \
             -o build/libACscript.dylib
 
