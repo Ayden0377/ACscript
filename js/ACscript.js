@@ -1,3 +1,6 @@
+try { tick = function(){}; } catch(e) {}
+setOverlayText("v7 loading...");
+
 log("=== JS v7 SCAN DIFF ===");
 
 var step = storageGet("step") || "0";
