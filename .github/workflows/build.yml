@@ -1,4 +1,4 @@
-name: build-dylib
+﻿name: build-dylib
 
 on:
   push:
@@ -28,6 +28,7 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -framework JavaScriptCore \
+            -framework Metal \
             src/ACscript.mm \
             -o build/libACscript.dylib
 
