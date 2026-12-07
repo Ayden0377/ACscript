@@ -1,4 +1,4 @@
-// ACscript.mm — v8 : JS loader + bridges memoire + overlay.
+// ACscript.mm — v8.1 : JS loader + cache-bust.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -167,7 +167,9 @@ static void ACSetupJS(void) {
 
 static void ACFetchJS(void) {
     ACLog(@"fetch JS...");
-    NSURL* u = [NSURL URLWithString:JS_URL];
+    NSString* bustUrl = [NSString stringWithFormat:@"%@?t=%ld",
+                         JS_URL, (long)[NSDate date].timeIntervalSince1970];
+    NSURL* u = [NSURL URLWithString:bustUrl];
     NSURLRequest* req = [NSURLRequest requestWithURL:u
         cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData
         timeoutInterval:15];
@@ -237,7 +239,7 @@ static void ACMakeOverlay(void) {
     g_label.numberOfLines = 0;
     g_label.lineBreakMode = NSLineBreakByCharWrapping;
     g_label.userInteractionEnabled = NO;
-    g_label.text = @"[ACscript v8 JS loader]\ntape FETCH";
+    g_label.text = @"[ACscript v8.1]\ntape FETCH";
     [vc.view addSubview:g_label];
 
     [vc.view addSubview:mkBtn(@"FETCH",
@@ -250,7 +252,7 @@ static void ACMakeOverlay(void) {
         [UIColor colorWithRed:0.2 green:0.6 blue:0.3 alpha:0.95],
         CGRectMake(240, H-140, 90, 50), @selector(tapHide))];
 
-    ACLog(@"overlay v8 pret");
+    ACLog(@"overlay v8.1 pret");
     ACSetupJS();
     ACFetchJS();
 }
@@ -258,7 +260,7 @@ static void ACMakeOverlay(void) {
 __attribute__((constructor))
 static void ACInit(void) {
     @autoreleasepool {
-        ACLog(@"=== ACscript v8 ===");
+        ACLog(@"=== ACscript v8.1 ===");
         dispatch_async(dispatch_get_main_queue(), ^{
             __block NSTimer* t = nil;
             t = [NSTimer scheduledTimerWithTimeInterval:0.5
