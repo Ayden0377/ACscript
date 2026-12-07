@@ -1,15 +1,13 @@
 // ACscript.mm — v8 : JS loader + bridges memoire + overlay.
-// Edite js/ACscript.js dans le repo, tape FETCH dans le jeu, c est live.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <mach/vm_region.h>
+#import <mach/vm_map.h>
 #include <math.h>
 
-// >>> URL DU JS <<< — pointe vers TON repo
 static NSString* const JS_URL =
     @"https://raw.githubusercontent.com/Ayden0377/ACscript/main/js/ACscript.js";
 
@@ -30,7 +28,6 @@ static NSLock*   g_lock  = nil;
 static JSContext* g_ctx  = nil;
 static NSString* g_js_source = nil;
 static NSMutableDictionary* g_storage = nil;
-static UIView*   g_btn_container = nil;
 
 static void ACLog(NSString* fmt, ...) {
     va_list a; va_start(a, fmt);
@@ -54,14 +51,14 @@ static void ACLog(NSString* fmt, ...) {
 }
 
 static BOOL safeRead(uintptr_t a, void* buf, size_t n) {
-    mach_vm_size_t out = 0;
-    return mach_vm_read_overwrite(mach_task_self(),
-        (mach_vm_address_t)a, n, (mach_vm_address_t)buf, &out) == KERN_SUCCESS
+    vm_size_t out = 0;
+    return vm_read_overwrite(mach_task_self(),
+        (vm_address_t)a, (vm_size_t)n, (vm_address_t)buf, &out) == KERN_SUCCESS
         && out == n;
 }
 static BOOL safeWrite(uintptr_t a, const void* buf, size_t n) {
-    return mach_vm_write(mach_task_self(),
-        (mach_vm_address_t)a, (vm_offset_t)buf, (mach_msg_type_number_t)n)
+    return vm_write(mach_task_self(),
+        (vm_address_t)a, (vm_offset_t)buf, (mach_msg_type_number_t)n)
         == KERN_SUCCESS;
 }
 
@@ -98,7 +95,6 @@ static void ACSetupJS(void) {
         safeWrite(a, &v, 4);
     };
 
-    // scan(min, max, needOneAbove, maxPages) -> array de {addr, x, y, z}
     g_ctx[@"scanVec3"] = ^NSArray*(JSValue* jmin, JSValue* jmax,
                                    JSValue* jneed, JSValue* jmaxPages) {
         float mn = (float)[jmin toDouble];
@@ -256,7 +252,7 @@ static void ACMakeOverlay(void) {
 
     ACLog(@"overlay v8 pret");
     ACSetupJS();
-    ACFetchJS();  // fetch auto au premier launch
+    ACFetchJS();
 }
 
 __attribute__((constructor))
