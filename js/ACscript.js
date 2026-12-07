@@ -1,21 +1,17 @@
-log("=== JS v4 LIVE POS ===");
+log("=== JS v5 DEBUG ===");
 
-// adresse trouvee par SNAP/DIFF (session-locale)
 var PLAYER = 0x10af9801c;
+var count = 0;
 
 function tick() {
+    count++;
     var p = readFloat3(PLAYER);
     if (!p) {
-        setOverlayText("addr invalide, refais SNAP");
-        return;
+        log(count + ": INVALID");
+    } else {
+        log(count + ": " + p[0].toFixed(1) + " " + p[1].toFixed(1) + " " + p[2].toFixed(1));
     }
-    setOverlayText(
-        "PLAYER\n" +
-        "X=" + p[0].toFixed(2) + "\n" +
-        "Y=" + p[1].toFixed(2) + "\n" +
-        "Z=" + p[2].toFixed(2)
-    );
-    schedule(tick, 200);
+    schedule(tick, 500);
 }
 
 tick();
