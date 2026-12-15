@@ -26,8 +26,9 @@ jobs:
       - name: Download iOS SDK
         if: steps.cache-sdk.outputs.cache-hit != 'true'
         run: |
-          curl -sL -o sdk.tbz https://github.com/theos/sdks/raw/master/iPhoneOS17.5.sdk.tbz
-          tar -xf sdk.tbz
+          curl -sL -o sdk.zip https://github.com/xybp888/iOS-SDKs/releases/download/iOS17.5-SDKs/iPhoneOS17.5.sdk.zip
+          sudo apt-get install -y unzip
+          unzip -q sdk.zip
           mv iPhoneOS17.5.sdk iPhoneOS.sdk
           ls iPhoneOS.sdk | head -5
           du -sh iPhoneOS.sdk
