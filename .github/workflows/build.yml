@@ -123,8 +123,8 @@ jobs:
             -o build/libACscript.dylib 2>&1 | tee build/compile.log | tail -80
           test -f build/libACscript.dylib || { echo "=== LAST 60 LINES OF COMPILE LOG ==="; tail -60 build/compile.log; exit 1; }
 
-      - name: Fake-sign
-        run: ldid -S build/libACscript.dylib
+      - name: Fake-sign (best-effort)
+        run: ldid -S build/libACscript.dylib || echo "[!] ldid failed; eSign will re-sign on install, continuing."
 
       - name: Show result
         run: |
