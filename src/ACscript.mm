@@ -285,14 +285,42 @@ static void AC_vkCmdPushConstants_hook(VkCommandBuffer cb, VkPipelineLayout pl,
     if (g_orig_vkPushConstants) g_orig_vkPushConstants(cb, pl, st, off, sz, v);
 }
 
+// --- dlsym hook: engines using Vulkan resolve vkCmd* at runtime via dlsym,
+//     not lazy binding, so we need to rewrite those lookups as they happen. ---
+typedef void* (*dlsym_t)(void*, const char*);
+static dlsym_t g_orig_dlsym = NULL;
+static std::atomic<int> g_dlsym_vk_calls{0};
+
+static void* AC_dlsym_hook(void* handle, const char* symbol) {
+    if (!g_orig_dlsym) return NULL;
+    if (symbol && strncmp(symbol, "vk", 2) == 0) {
+        g_dlsym_vk_calls.fetch_add(1);
+        if (g_dlsym_vk_calls.load() < 20) ACLog(@"dlsym vk: %s", symbol);
+    }
+    if (symbol && strcmp(symbol, "vkCmdPushConstants") == 0) {
+        void* real = g_orig_dlsym(handle, symbol);
+        if (real) {
+            g_orig_vkPushConstants = (vkCmdPushConstants_t)real;
+            ACLog(@"INTERCEPT dlsym(vkCmdPushConstants) real=%p -> hook=%p",
+                  real, (void*)AC_vkCmdPushConstants_hook);
+            return (void*)AC_vkCmdPushConstants_hook;
+        }
+    }
+    return g_orig_dlsym(handle, symbol);
+}
+
 static void AC_installVkHooks(void) {
     struct rebinding r[] = {
         { "vkCmdPushConstants",
           (void*)AC_vkCmdPushConstants_hook,
           (void**)&g_orig_vkPushConstants },
+        { "dlsym",
+          (void*)AC_dlsym_hook,
+          (void**)&g_orig_dlsym },
     };
     int ret = rebind_symbols(r, sizeof(r)/sizeof(r[0]));
-    ACLog(@"fishhook vkCmdPushConstants: ret=%d orig=%p", ret, g_orig_vkPushConstants);
+    ACLog(@"fishhook rebind: ret=%d vkPC=%p dlsym=%p",
+          ret, g_orig_vkPushConstants, g_orig_dlsym);
 }
 static inline bool isProjection(const float* m) {
     return fabsf(m[15]) < 0.01f && (fabsf(fabsf(m[11]) - 1.0f) < 0.01f);
@@ -634,12 +662,12 @@ static void drawMenu(void) {
     // Persistent debug bar — always visible, so you don't have to hunt for the log.
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.95f, 0.75f, 1.0f));
-        ImGui::Text("DEBUG  FC:%s  view:%s  proj:%s  JPH:%s  vkPC:%d/%d",
+        ImGui::Text("DEBUG  FC:%s view:%s proj:%s vkPC:%d/%d dlsymVk:%d",
                     g_fc_found.load() ? "Y" : "N",
                     g_have_view.load() ? "Y" : "N",
                     g_have_proj.load() ? "Y" : "N",
-                    (g_jph_update || g_jph_body_get_pos) ? "Y" : "N",
-                    g_pc_mat_hits.load(), g_pc_calls.load());
+                    g_pc_mat_hits.load(), g_pc_calls.load(),
+                    g_dlsym_vk_calls.load());
         ImGui::PopStyleColor();
         ImGui::Separator();
     }
