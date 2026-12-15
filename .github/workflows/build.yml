@@ -11,12 +11,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show Xcode
-        run: xcodebuild -version
+      - name: Cache ImGui sources
+        id: cache-imgui
+        uses: actions/cache@v4
+        with:
+          path: imgui-src
+          key: imgui-v1.91.1
 
       - name: Fetch ImGui
+        if: steps.cache-imgui.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch v1.91.1 https://github.com/ocornut/imgui.git imgui-src
+
+      - name: Stage ImGui into src/
+        run: |
           mkdir -p src/imgui
           cp imgui-src/imgui.cpp \
              imgui-src/imgui.h \
@@ -31,7 +39,21 @@ jobs:
              imgui-src/backends/imgui_impl_metal.h \
              imgui-src/backends/imgui_impl_metal.mm \
              src/imgui/
-          ls -la src/imgui/
+
+      - name: Cache ldid binary
+        id: cache-ldid
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/bin/ldid
+          key: ldid-procursus9-x86_64
+
+      - name: Install ldid (direct binary, no brew)
+        if: steps.cache-ldid.outputs.cache-hit != 'true'
+        run: |
+          curl -sLo /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus9/ldid_macosx_x86_64
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          ldid -V
 
       - name: Compile dylib
         run: |
@@ -42,17 +64,15 @@ jobs:
             -dynamiclib \
             -fobjc-arc \
             -O2 \
-            -Wall -Wno-unused-variable -Wno-unused-function -Wno-nullability-completeness \
+            -w \
             -std=c++17 \
             -I src/imgui \
-            -DIMGUI_IMPL_METAL_CPP_EXTENSIONS=0 \
             -install_name "@executable_path/Frameworks/libACscript.dylib" \
             -framework Foundation \
             -framework UIKit \
             -framework QuartzCore \
             -framework CoreGraphics \
             -framework Metal \
-            -framework MetalKit \
             src/imgui/imgui.cpp \
             src/imgui/imgui_draw.cpp \
             src/imgui/imgui_widgets.cpp \
@@ -62,9 +82,7 @@ jobs:
             -o build/libACscript.dylib
 
       - name: Fake-sign
-        run: |
-          brew install ldid
-          ldid -S build/libACscript.dylib
+        run: ldid -S build/libACscript.dylib
 
       - name: Show result
         run: |
