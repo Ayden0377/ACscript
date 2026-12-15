@@ -377,28 +377,37 @@ static void ACrecordBytes(const void* bytes, NSUInteger len, NSUInteger idx, int
     [(id)self ac_setFragmentBytes:bytes length:len atIndex:idx];
     ACrecordBytes(bytes, len, idx, 1);
 }
-// MTLBuffer-based uniforms — what MEEngine actually uses (OneScript hooks these).
+// MTLBuffer-based uniforms (safe variant: only read small buffers with CPU-visible
+// storage; skip anything that looks like a vertex/index buffer).
 - (void)ac_setVertexBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     [(id)self ac_setVertexBuffer:buf offset:off atIndex:idx];
-    if (buf && [buf respondsToSelector:@selector(contents)] &&
-        [buf respondsToSelector:@selector(length)]) {
-        void* base = [(id<MTLBuffer>)buf contents];
-        NSUInteger blen = [(id<MTLBuffer>)buf length];
-        if (base && blen > off) {
-            ACrecordBytes((const uint8_t*)base + off, blen - off, idx, 2);
-        }
-    }
+    @try {
+        if (!buf) return;
+        if (![buf conformsToProtocol:@protocol(MTLBuffer)]) return;
+        id<MTLBuffer> mb = (id<MTLBuffer>)buf;
+        if (mb.storageMode == MTLStorageModePrivate) return;
+        NSUInteger blen = mb.length;
+        if (blen < 64 || blen > 4096) return;        // uniforms, not big VBOs
+        if (off > blen || (blen - off) < 64) return;
+        void* base = mb.contents;
+        if (!base) return;
+        ACrecordBytes((const uint8_t*)base + off, blen - off, idx, 2);
+    } @catch (NSException*) {}
 }
 - (void)ac_setFragmentBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     [(id)self ac_setFragmentBuffer:buf offset:off atIndex:idx];
-    if (buf && [buf respondsToSelector:@selector(contents)] &&
-        [buf respondsToSelector:@selector(length)]) {
-        void* base = [(id<MTLBuffer>)buf contents];
-        NSUInteger blen = [(id<MTLBuffer>)buf length];
-        if (base && blen > off) {
-            ACrecordBytes((const uint8_t*)base + off, blen - off, idx, 3);
-        }
-    }
+    @try {
+        if (!buf) return;
+        if (![buf conformsToProtocol:@protocol(MTLBuffer)]) return;
+        id<MTLBuffer> mb = (id<MTLBuffer>)buf;
+        if (mb.storageMode == MTLStorageModePrivate) return;
+        NSUInteger blen = mb.length;
+        if (blen < 64 || blen > 4096) return;
+        if (off > blen || (blen - off) < 64) return;
+        void* base = mb.contents;
+        if (!base) return;
+        ACrecordBytes((const uint8_t*)base + off, blen - off, idx, 3);
+    } @catch (NSException*) {}
 }
 @end
 
