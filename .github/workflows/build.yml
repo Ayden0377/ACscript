@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -128,3 +131,18 @@ jobs:
           name: libACscript
           path: build/libACscript.dylib
           retention-days: 30
+
+      - name: Commit compile log on failure (debug aid)
+        if: failure()
+        run: |
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          mkdir -p logs
+          cp build/compile.log logs/last-failure.log 2>/dev/null || echo "no compile.log produced" > logs/last-failure.log
+          echo "" >> logs/last-failure.log
+          echo "=== SDK LAYOUT ===" >> logs/last-failure.log
+          ls -la iPhoneOS.sdk/ 2>&1 | head -30 >> logs/last-failure.log
+          find iPhoneOS.sdk -maxdepth 4 -name "*.framework" 2>/dev/null | head -20 >> logs/last-failure.log
+          git add -f logs/last-failure.log
+          git commit -m "chore: compile log [skip ci]" || true
+          git push origin main || true
