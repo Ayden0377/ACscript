@@ -361,7 +361,9 @@ static void ACrecordMatrix(const float* m, NSUInteger idx, int kind) {
 static void ACrecordBytes(const void* bytes, NSUInteger len, NSUInteger idx, int kind) {
     if (len < 64) return;
     const float* f = (const float*)bytes;
+    // Uniform blocks rarely pack more than 4-8 mat4s; beyond that it's vertex data.
     NSUInteger n = len / 64;
+    if (n > 8) n = 8;
     for (NSUInteger i = 0; i < n; i++) ACrecordMatrix(f + i * 16, idx, kind);
 }
 
@@ -374,6 +376,29 @@ static void ACrecordBytes(const void* bytes, NSUInteger len, NSUInteger idx, int
 - (void)ac_setFragmentBytes:(const void*)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx {
     [(id)self ac_setFragmentBytes:bytes length:len atIndex:idx];
     ACrecordBytes(bytes, len, idx, 1);
+}
+// MTLBuffer-based uniforms — what MEEngine actually uses (OneScript hooks these).
+- (void)ac_setVertexBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    [(id)self ac_setVertexBuffer:buf offset:off atIndex:idx];
+    if (buf && [buf respondsToSelector:@selector(contents)] &&
+        [buf respondsToSelector:@selector(length)]) {
+        void* base = [(id<MTLBuffer>)buf contents];
+        NSUInteger blen = [(id<MTLBuffer>)buf length];
+        if (base && blen > off) {
+            ACrecordBytes((const uint8_t*)base + off, blen - off, idx, 2);
+        }
+    }
+}
+- (void)ac_setFragmentBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    [(id)self ac_setFragmentBuffer:buf offset:off atIndex:idx];
+    if (buf && [buf respondsToSelector:@selector(contents)] &&
+        [buf respondsToSelector:@selector(length)]) {
+        void* base = [(id<MTLBuffer>)buf contents];
+        NSUInteger blen = [(id<MTLBuffer>)buf length];
+        if (base && blen > off) {
+            ACrecordBytes((const uint8_t*)base + off, blen - off, idx, 3);
+        }
+    }
 }
 @end
 
@@ -402,6 +427,8 @@ static void ACinstallMetalHook(void) {
         if (class_conformsToProtocol(c, p)) {
             ACswizzle(c, @selector(setVertexBytes:length:atIndex:),   @selector(ac_setVertexBytes:length:atIndex:));
             ACswizzle(c, @selector(setFragmentBytes:length:atIndex:), @selector(ac_setFragmentBytes:length:atIndex:));
+            ACswizzle(c, @selector(setVertexBuffer:offset:atIndex:),   @selector(ac_setVertexBuffer:offset:atIndex:));
+            ACswizzle(c, @selector(setFragmentBuffer:offset:atIndex:), @selector(ac_setFragmentBuffer:offset:atIndex:));
             hooked++;
         }
     }
