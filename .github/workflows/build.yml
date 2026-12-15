@@ -7,9 +7,44 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-15 lld-15 libplist-utils tar curl
+
+      - name: Cache iOS SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: iPhoneOS.sdk
+          key: iphoneos-sdk-17.5
+
+      - name: Download iOS SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          curl -sL -o sdk.tbz https://github.com/theos/sdks/raw/master/iPhoneOS17.5.sdk.tbz
+          tar -xf sdk.tbz
+          mv iPhoneOS17.5.sdk iPhoneOS.sdk
+          ls iPhoneOS.sdk | head -5
+          du -sh iPhoneOS.sdk
+
+      - name: Cache ldid binary
+        id: cache-ldid
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/bin/ldid
+          key: ldid-linux-x86_64-v2.1.5
+
+      - name: Install ldid (linux static)
+        if: steps.cache-ldid.outputs.cache-hit != 'true'
+        run: |
+          sudo curl -sL -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus9/ldid_linux_x86_64
+          sudo chmod +x /usr/local/bin/ldid
+          ldid -V || true
 
       - name: Cache ImGui sources
         id: cache-imgui
@@ -40,32 +75,19 @@ jobs:
              imgui-src/backends/imgui_impl_metal.mm \
              src/imgui/
 
-      - name: Cache ldid binary
-        id: cache-ldid
-        uses: actions/cache@v4
-        with:
-          path: /usr/local/bin/ldid
-          key: ldid-procursus9-x86_64
-
-      - name: Install ldid (direct binary, no brew)
-        if: steps.cache-ldid.outputs.cache-hit != 'true'
-        run: |
-          curl -sLo /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus9/ldid_macosx_x86_64
-          chmod +x /tmp/ldid
-          sudo mv /tmp/ldid /usr/local/bin/ldid
-          ldid -V
-
-      - name: Compile dylib
+      - name: Compile dylib (linux -> arm64 iOS)
         run: |
           mkdir -p build
-          xcrun -sdk iphoneos clang++ \
-            -target arm64-apple-ios14.0 \
+          clang++-15 \
+            --target=arm64-apple-ios14.0 \
+            -isysroot $PWD/iPhoneOS.sdk \
             -arch arm64 \
             -dynamiclib \
             -fobjc-arc \
             -O2 \
             -w \
             -std=c++17 \
+            -fuse-ld=lld-15 \
             -I src/imgui \
             -install_name "@executable_path/Frameworks/libACscript.dylib" \
             -framework Foundation \
