@@ -14,10 +14,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cross-compile toolchain
+      - name: Install cross-compile toolchain (clang-18)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-15 lld-15 libplist-utils tar curl
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg libplist-utils tar curl
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 18 all
+          sudo ln -sf /usr/bin/clang-18   /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-18  /usr/local/bin/ld.lld
+          clang++ --version
 
       - name: Cache iOS SDK
         id: cache-sdk
@@ -79,19 +84,19 @@ jobs:
              imgui-src/backends/imgui_impl_metal.mm \
              src/imgui/
 
-      - name: Inspect SDK layout (debug)
+      - name: Patch SDK (stub missing CVDisplayLink.h)
         run: |
-          echo "=== Top level ==="
-          ls -la iPhoneOS.sdk | head -20
-          echo "=== Frameworks locations ==="
-          find iPhoneOS.sdk -maxdepth 4 -name "Foundation.framework" -o -name "UIKit.framework" -o -name "Metal.framework" 2>/dev/null | head -10
-          echo "=== usr/include present? ==="
-          ls iPhoneOS.sdk/usr/include 2>/dev/null | head -5 || echo "NO usr/include"
+          STUB=iPhoneOS.sdk/System/Library/Frameworks/CoreVideo.framework/Headers/CVDisplayLink.h
+          if [ ! -f "$STUB" ]; then
+            echo "// ACscript stub: CVDisplayLink is macOS-only, not present in iPhoneOS SDK." > "$STUB"
+            echo "#pragma once" >> "$STUB"
+            echo "Stubbed $STUB"
+          fi
 
       - name: Compile dylib (linux -> arm64 iOS)
         run: |
           mkdir -p build
-          clang++-15 \
+          clang++ \
             --target=arm64-apple-ios14.0 \
             -isysroot $PWD/iPhoneOS.sdk \
             -arch arm64 \
@@ -100,7 +105,8 @@ jobs:
             -O2 \
             -w \
             -std=c++17 \
-            -fuse-ld=lld-15 \
+            -stdlib=libc++ \
+            -fuse-ld=lld \
             -I src/imgui \
             -install_name "@executable_path/Frameworks/libACscript.dylib" \
             -framework Foundation \
@@ -115,7 +121,6 @@ jobs:
             src/imgui/imgui_impl_metal.mm \
             src/ACscript.mm \
             -o build/libACscript.dylib 2>&1 | tee build/compile.log | tail -80
-          # Always exit based on clang's status (tee eats exit code)
           test -f build/libACscript.dylib || { echo "=== LAST 60 LINES OF COMPILE LOG ==="; tail -60 build/compile.log; exit 1; }
 
       - name: Fake-sign
