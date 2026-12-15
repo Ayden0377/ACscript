@@ -326,6 +326,8 @@ static inline bool isProjection(const float* m) {
     return fabsf(m[15]) < 0.01f && (fabsf(fabsf(m[11]) - 1.0f) < 0.01f);
 }
 
+static std::atomic<int> g_mat_dumps{0};
+
 static void ACrecordMatrix(const float* m, NSUInteger idx, int kind) {
     if (g_in_our_render.load()) return;
     if (!g_mats_capture.load()) return;
@@ -335,6 +337,18 @@ static void ACrecordMatrix(const float* m, NSUInteger idx, int kind) {
     if (g_mats->size() >= MATS_MAX) g_mats->erase(g_mats->begin());
     g_mats->push_back(x);
     [g_mats_lock unlock];
+
+    // Dump first few matrices so we can see what shapes the game sends and
+    // tune the view/proj classifier accordingly.
+    if (g_mat_dumps.load() < 8) {
+        int n = g_mat_dumps.fetch_add(1) + 1;
+        ACLog(@"mat#%d idx=%lu kind=%d", n, (unsigned long)idx, kind);
+        ACLog(@"  %+.3f %+.3f %+.3f %+.3f", m[0], m[1], m[2], m[3]);
+        ACLog(@"  %+.3f %+.3f %+.3f %+.3f", m[4], m[5], m[6], m[7]);
+        ACLog(@"  %+.3f %+.3f %+.3f %+.3f", m[8], m[9], m[10], m[11]);
+        ACLog(@"  %+.3f %+.3f %+.3f %+.3f", m[12], m[13], m[14], m[15]);
+    }
+
     if (isAffine(m)) {
         memcpy(g_view_mat, m, sizeof(g_view_mat));
         g_have_view.store(true);
@@ -952,25 +966,6 @@ static void ACInit(void) {
         _dyld_register_func_for_add_image(AConImageAdd);
         NSLog(@"[AC] =============== ACscript v11 init ===============");
         dispatch_async(dispatch_get_main_queue(), ^{
-            // Boot proof-of-life: a visible toast so you KNOW the dylib was loaded.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                UIScene* s = [[UIApplication sharedApplication].connectedScenes anyObject];
-                UIWindowScene* ws = [s isKindOfClass:[UIWindowScene class]] ? (UIWindowScene*)s : nil;
-                UIWindow* keyWin = nil;
-                for (UIWindow* w in ws.windows) { if (w.isKeyWindow) { keyWin = w; break; } }
-                if (!keyWin && ws.windows.count) keyWin = ws.windows.firstObject;
-                UIViewController* vc = keyWin.rootViewController;
-                while (vc.presentedViewController) vc = vc.presentedViewController;
-                if (!vc) return;
-                UIAlertController* a = [UIAlertController
-                    alertControllerWithTitle:@"ACscript v11"
-                    message:@"Dylib loaded — built by Olivia\nhttps://discord.gg/ojailbreaks"
-                    preferredStyle:UIAlertControllerStyleAlert];
-                [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                [vc presentViewController:a animated:YES completion:nil];
-                NSLog(@"[AC] boot alert presented");
-            });
             __block NSTimer* t = nil;
             t = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
                 if (g_win) { [timer invalidate]; return; }
