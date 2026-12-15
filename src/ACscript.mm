@@ -172,26 +172,39 @@ static void AConImageAdd(const struct mach_header* mh, intptr_t slide) {
     if (!dladdr((const void*)mh, &info)) return;
     const char* n = info.dli_fname;
     if (!n) return;
-    if (strstr(n, "FiveCityBeta") || strstr(n, "/FiveCityBeta.app/FiveCityBeta")) {
-        g_fc_found.store(true);
-        g_fc_slide = slide;
-        g_fc_base = (uintptr_t)mh;
-        // Walk load commands to estimate text size
-        const struct mach_header_64* mh64 = (const struct mach_header_64*)mh;
-        if (mh64->magic == MH_MAGIC_64) {
-            const struct load_command* lc = (const struct load_command*)((const uint8_t*)mh64 + sizeof(*mh64));
-            for (uint32_t i = 0; i < mh64->ncmds; i++) {
-                if (lc->cmd == LC_SEGMENT_64) {
-                    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
-                    if (strcmp(sg->segname, "__TEXT") == 0) g_fc_size += sg->vmsize;
-                }
-                lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
-            }
-        }
-        ACLog(@"FC image: %s slide=0x%lx base=0x%lx textSize=0x%lx",
-              n, (long)slide, (unsigned long)g_fc_base, (unsigned long)g_fc_size);
-        dispatch_async(dispatch_get_main_queue(), ^{ ACtryResolveSymbols(); });
+    // Log all non-system, non-cache images so we see what the game bundles
+    if (!strstr(n, "/System/") && !strstr(n, "/usr/lib/") && !strstr(n, "libACscript")) {
+        ACLog(@"image: %s", n);
     }
+}
+
+// Pin the main executable (image 0) as the game binary — no string guessing.
+static void ACBindMainBinary(void) {
+    const char* name = _dyld_get_image_name(0);
+    const struct mach_header* mh = _dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    if (!name || !mh) { ACLog(@"MAIN binary lookup FAILED"); return; }
+
+    g_fc_found.store(true);
+    g_fc_slide = slide;
+    g_fc_base = (uintptr_t)mh;
+
+    const struct mach_header_64* mh64 = (const struct mach_header_64*)mh;
+    if (mh64->magic == MH_MAGIC_64) {
+        const struct load_command* lc =
+            (const struct load_command*)((const uint8_t*)mh64 + sizeof(*mh64));
+        for (uint32_t i = 0; i < mh64->ncmds; i++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                if (strcmp(sg->segname, "__TEXT") == 0) g_fc_size += sg->vmsize;
+            }
+            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+        }
+    }
+    ACLog(@"MAIN: %s", name);
+    ACLog(@"  slide=0x%lx base=0x%lx textSize=0x%lx",
+          (long)slide, (unsigned long)g_fc_base, (unsigned long)g_fc_size);
+    ACtryResolveSymbols();
 }
 
 // ============================================================
@@ -551,6 +564,19 @@ static void drawMenu(void) {
         return;
     }
 
+    // Persistent debug bar — always visible, so you don't have to hunt for the log.
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.95f, 0.75f, 1.0f));
+        ImGui::Text("DEBUG  FC:%s  view:%s  proj:%s  JPH:%s  logs:%d",
+                    g_fc_found.load() ? "Y" : "N",
+                    g_have_view.load() ? "Y" : "N",
+                    g_have_proj.load() ? "Y" : "N",
+                    (g_jph_update || g_jph_body_get_pos) ? "Y" : "N",
+                    (int)g_log_lines.count);
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+    }
+
     ImGui::BeginChild("##sidebar", ImVec2(130, 0), true);
     const char* sections[] = {
         "Visuals", "Assistance", "Player", "Teleport", "World", "Misc", "Customize"
@@ -826,6 +852,7 @@ __attribute__((constructor))
 static void ACInit(void) {
     @autoreleasepool {
         AC_loadSettings();
+        ACBindMainBinary();
         _dyld_register_func_for_add_image(AConImageAdd);
         NSLog(@"[AC] =============== ACscript v11 init ===============");
         dispatch_async(dispatch_get_main_queue(), ^{
