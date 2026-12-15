@@ -137,6 +137,18 @@ jobs:
           path: build/libACscript.dylib
           retention-days: 30
 
+      - name: Publish dylib as public GitHub release (anonymous download)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest build/libACscript.dylib \
+            --title "Latest build (run #${{ github.run_number }})" \
+            --notes "Auto-publish from commit ${{ github.sha }}. Anonymous download: https://github.com/${{ github.repository }}/releases/download/latest/libACscript.dylib" \
+            --target main
+          echo "Release URL: https://github.com/${{ github.repository }}/releases/download/latest/libACscript.dylib"
+
       - name: Commit compile log on failure (debug aid)
         if: failure()
         run: |
