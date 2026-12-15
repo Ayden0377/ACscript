@@ -14,6 +14,25 @@ jobs:
       - name: Show Xcode
         run: xcodebuild -version
 
+      - name: Fetch ImGui
+        run: |
+          git clone --depth 1 --branch v1.91.1 https://github.com/ocornut/imgui.git imgui-src
+          mkdir -p src/imgui
+          cp imgui-src/imgui.cpp \
+             imgui-src/imgui.h \
+             imgui-src/imgui_internal.h \
+             imgui-src/imconfig.h \
+             imgui-src/imstb_rectpack.h \
+             imgui-src/imstb_textedit.h \
+             imgui-src/imstb_truetype.h \
+             imgui-src/imgui_draw.cpp \
+             imgui-src/imgui_widgets.cpp \
+             imgui-src/imgui_tables.cpp \
+             imgui-src/backends/imgui_impl_metal.h \
+             imgui-src/backends/imgui_impl_metal.mm \
+             src/imgui/
+          ls -la src/imgui/
+
       - name: Compile dylib
         run: |
           mkdir -p build
@@ -23,13 +42,22 @@ jobs:
             -dynamiclib \
             -fobjc-arc \
             -O2 \
-            -Wall \
-            -install_name "@executable_path/libACscript.dylib" \
+            -Wall -Wno-unused-variable -Wno-unused-function -Wno-nullability-completeness \
+            -std=c++17 \
+            -I src/imgui \
+            -DIMGUI_IMPL_METAL_CPP_EXTENSIONS=0 \
+            -install_name "@executable_path/Frameworks/libACscript.dylib" \
             -framework Foundation \
             -framework UIKit \
             -framework QuartzCore \
             -framework CoreGraphics \
             -framework Metal \
+            -framework MetalKit \
+            src/imgui/imgui.cpp \
+            src/imgui/imgui_draw.cpp \
+            src/imgui/imgui_widgets.cpp \
+            src/imgui/imgui_tables.cpp \
+            src/imgui/imgui_impl_metal.mm \
             src/ACscript.mm \
             -o build/libACscript.dylib
 

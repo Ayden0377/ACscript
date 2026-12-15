@@ -1,24 +1,30 @@
-﻿// ACscript.mm — v10.0 : full native C++/ObjC++ menu, Metal hook, ESP debug, persistent settings.
+﻿// ACscript.mm — v11.0 : ImGui + Metal backend (comme OneScript), image walker, menu natif complet.
 // Built by Olivia — https://discord.gg/ojailbreaks
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <mach/vm_region.h>
 #import <mach/vm_map.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <math.h>
 #include <string>
 #include <vector>
 #include <atomic>
 
+#include "imgui.h"
+#include "imgui_impl_metal.h"
+
 // ============================================================
-// SETTINGS (persisted via NSUserDefaults)
+// SETTINGS (POD, persisted via NSUserDefaults)
 // ============================================================
 struct ACSettings {
-    // Visuals/ESP
     bool esp_enable = true;
     bool draw_boxes = true;
     bool draw_health = true;
@@ -35,7 +41,6 @@ struct ACSettings {
     bool vehicle_esp = false;
     bool threat_arc_360 = false;
     bool damage_numbers = false;
-    // Crosshair
     bool draw_crosshair = true;
     int  crosshair_style = 0;
     bool reactive_crosshair = true;
@@ -45,14 +50,12 @@ struct ACSettings {
     bool movement_trail = false;
     bool proximity_alert = false;
     float alert_distance = 65.0f;
-    // Filter
     bool hide_dead = true;
     bool only_armed = false;
     bool highlight_tracked = true;
     float esp_range = 320.0f;
     bool threat_color_mode = true;
     bool custom_esp_colors = false;
-    // Assistance
     bool infinite_clip = false;
     bool no_recoil = false;
     bool no_spread = false;
@@ -61,7 +64,6 @@ struct ACSettings {
     float fire_rate = 2.4f;
     bool extended_range = false;
     float weapon_range = 3.0f;
-    // Player
     bool player_hack = false;
     float player_speed = 2.2f;
     bool fly_hack = false;
@@ -69,14 +71,12 @@ struct ACSettings {
     bool no_fall = false;
     bool super_jump = false;
     float jump_height = 6.0f;
-    // Vehicle
     bool vehicle_hack = false;
     float vehicle_speed = 2.4f;
     float acceleration = 2.1f;
     bool instant_brake = false;
     bool super_grip = false;
     float downforce = 2.2f;
-    // World
     bool sky_changer = false;
     bool sky_gradient = false;
     float sky_sensitivity = 0.72f;
@@ -92,23 +92,21 @@ struct ACSettings {
     bool sharpness_boost = false;
     bool view_distance_toggle = true;
     float render_distance = 450.0f;
-    // Aimbot (own addition)
     bool aim_enable = false;
     bool aim_silent = true;
     float aim_fov = 120.0f;
     bool aim_target_head = true;
-    // Misc / debug
     bool debug_mat_overlay = false;
-    bool menu_visible = false;
-    int  active_section = 0; // 0 Visuals, 1 Assist, 2 Player, 3 Teleport, 4 World, 5 Misc, 6 Customize
+    bool menu_visible = true;
+    int  active_section = 0;
     int  active_tab = 0;
 };
 
 static ACSettings g_s;
-static NSString* const AC_DEFAULTS_KEY = @"ACscript.v10.settings";
+static NSString* const AC_DEFAULTS_KEY = @"ACscript.v11.settings";
 
 static void AC_saveSettings(void) {
-    NSMutableData* d = [NSMutableData dataWithBytes:&g_s length:sizeof(ACSettings)];
+    NSData* d = [NSData dataWithBytes:&g_s length:sizeof(ACSettings)];
     [[NSUserDefaults standardUserDefaults] setObject:d forKey:AC_DEFAULTS_KEY];
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
@@ -118,11 +116,10 @@ static void AC_loadSettings(void) {
 }
 
 // ============================================================
-// LOGGER (small stderr + ring to on-screen label when debug)
+// LOGGER (ring buffer, surfaced in ImGui console)
 // ============================================================
 static NSMutableArray<NSString*>* g_log_lines = nil;
 static NSLock* g_log_lock = nil;
-static UILabel* g_log_label = nil;
 
 static void ACLog(NSString* fmt, ...) {
     va_list a; va_start(a, fmt);
@@ -132,15 +129,13 @@ static void ACLog(NSString* fmt, ...) {
     dispatch_once(&once, ^{ g_log_lock = [NSLock new]; g_log_lines = [NSMutableArray array]; });
     [g_log_lock lock];
     [g_log_lines addObject:m];
-    while (g_log_lines.count > 16) [g_log_lines removeObjectAtIndex:0];
-    NSString* j = [g_log_lines componentsJoinedByString:@"\n"];
+    while (g_log_lines.count > 40) [g_log_lines removeObjectAtIndex:0];
     [g_log_lock unlock];
-    dispatch_async(dispatch_get_main_queue(), ^{ if (g_log_label) g_log_label.text = j; });
     NSLog(@"[AC] %@", m);
 }
 
 // ============================================================
-// MEMORY I/O (vm_read_overwrite / vm_write)
+// SAFE MEMORY I/O
 // ============================================================
 static BOOL ACsafeRead(uintptr_t a, void* buf, size_t n) {
     vm_size_t out = 0;
@@ -153,16 +148,63 @@ static BOOL ACsafeWrite(uintptr_t a, const void* buf, size_t n) {
 }
 
 // ============================================================
-// METAL HOOK — captures view/model matrices pushed as bytes
+// IMAGE WALKER — discover FiveCityBeta binary, slide, Jolt syms
+// ============================================================
+static std::atomic<bool> g_fc_found{false};
+static intptr_t g_fc_slide = 0;
+static uintptr_t g_fc_base = 0;
+static uintptr_t g_fc_size = 0;
+static void* g_jph_update = nullptr;
+static void* g_jph_body_get_pos = nullptr;
+
+static void ACtryResolveSymbols(void) {
+    // Try common Jolt mangled names — stripped in release will return NULL.
+    g_jph_update = dlsym(RTLD_DEFAULT,
+        "_ZN3JPH13PhysicsSystem6UpdateEfiPNS_13TempAllocatorEPNS_9JobSystemE");
+    g_jph_body_get_pos = dlsym(RTLD_DEFAULT,
+        "_ZNK3JPH4Body24GetCenterOfMassPositionEv");
+    ACLog(@"JPH::PhysicsSystem::Update = %p", g_jph_update);
+    ACLog(@"JPH::Body::GetCoMPos      = %p", g_jph_body_get_pos);
+}
+
+static void AConImageAdd(const struct mach_header* mh, intptr_t slide) {
+    Dl_info info;
+    if (!dladdr((const void*)mh, &info)) return;
+    const char* n = info.dli_fname;
+    if (!n) return;
+    if (strstr(n, "FiveCityBeta") || strstr(n, "/FiveCityBeta.app/FiveCityBeta")) {
+        g_fc_found.store(true);
+        g_fc_slide = slide;
+        g_fc_base = (uintptr_t)mh;
+        // Walk load commands to estimate text size
+        const struct mach_header_64* mh64 = (const struct mach_header_64*)mh;
+        if (mh64->magic == MH_MAGIC_64) {
+            const struct load_command* lc = (const struct load_command*)((const uint8_t*)mh64 + sizeof(*mh64));
+            for (uint32_t i = 0; i < mh64->ncmds; i++) {
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                    if (strcmp(sg->segname, "__TEXT") == 0) g_fc_size += sg->vmsize;
+                }
+                lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+            }
+        }
+        ACLog(@"FC image: %s slide=0x%lx base=0x%lx textSize=0x%lx",
+              n, (long)slide, (unsigned long)g_fc_base, (unsigned long)g_fc_size);
+        dispatch_async(dispatch_get_main_queue(), ^{ ACtryResolveSymbols(); });
+    }
+}
+
+// ============================================================
+// METAL HOOK — swizzle setVertexBytes / setFragmentBytes to capture matrices
 // ============================================================
 struct ACMat { float m[16]; NSUInteger idx; int kind; };
 
 static std::vector<ACMat>* g_mats = nullptr;
 static NSLock* g_mats_lock = nil;
 static std::atomic<bool> g_mats_capture{true};
+static std::atomic<bool> g_in_our_render{false};
 static const size_t MATS_MAX = 4096;
 
-// Last view matrix snapshot (16 floats) and last proj matrix snapshot
 static float g_view_mat[16] = {0};
 static float g_proj_mat[16] = {0};
 static std::atomic<bool> g_have_view{false};
@@ -173,11 +215,11 @@ static inline bool isAffine(const float* m) {
            fabsf(m[11]) < 0.001f && fabsf(m[15] - 1.0f) < 0.001f;
 }
 static inline bool isProjection(const float* m) {
-    // Typical perspective: m[11]==-1 or +-1 and m[15]==0
     return fabsf(m[15]) < 0.01f && (fabsf(fabsf(m[11]) - 1.0f) < 0.01f);
 }
 
 static void ACrecordMatrix(const float* m, NSUInteger idx, int kind) {
+    if (g_in_our_render.load()) return;
     if (!g_mats_capture.load()) return;
     if (!g_mats_lock || !g_mats) return;
     ACMat x; memcpy(x.m, m, sizeof(x.m)); x.idx = idx; x.kind = kind;
@@ -185,11 +227,7 @@ static void ACrecordMatrix(const float* m, NSUInteger idx, int kind) {
     if (g_mats->size() >= MATS_MAX) g_mats->erase(g_mats->begin());
     g_mats->push_back(x);
     [g_mats_lock unlock];
-
-    // Heuristic classification
     if (isAffine(m)) {
-        // Stable view matrix candidate: same values pushed per-frame many times
-        // For now assume the first affine with large translation is the view.
         memcpy(g_view_mat, m, sizeof(g_view_mat));
         g_have_view.store(true);
     } else if (isProjection(m)) {
@@ -250,7 +288,7 @@ static void ACinstallMetalHook(void) {
 }
 
 // ============================================================
-// WORLD -> SCREEN PROJECTION
+// WORLD -> SCREEN (uses captured view/proj)
 // ============================================================
 static inline void mat4_mul_vec4(const float* m, const float* v, float* o) {
     o[0] = m[0]*v[0] + m[4]*v[1] + m[8] *v[2] + m[12]*v[3];
@@ -259,7 +297,7 @@ static inline void mat4_mul_vec4(const float* m, const float* v, float* o) {
     o[3] = m[3]*v[0] + m[7]*v[1] + m[11]*v[2] + m[15]*v[3];
 }
 
-static bool ACworldToScreen(const float world[3], CGFloat sw, CGFloat sh, CGPoint* out) {
+static bool ACworldToScreen(const float world[3], float sw, float sh, ImVec2* out) {
     if (!g_have_view.load() || !g_have_proj.load()) return false;
     float v[4] = { world[0], world[1], world[2], 1.0f };
     float eye[4], clip[4];
@@ -274,93 +312,53 @@ static bool ACworldToScreen(const float world[3], CGFloat sw, CGFloat sh, CGPoin
 }
 
 // ============================================================
-// ESP OVERLAY LAYER
+// IMGUI RENDER PIPELINE (own CAMetalLayer overlay)
 // ============================================================
-@interface ACESPView : UIView
-@property (nonatomic, strong) CADisplayLink* link;
+static UIWindow*          g_win = nil;
+static UIView*            g_metal_view = nil;
+static CAMetalLayer*      g_overlay_layer = nil;
+static id<MTLDevice>      g_device = nil;
+static id<MTLCommandQueue> g_queue = nil;
+static CADisplayLink*     g_link = nil;
+static bool               g_imgui_ready = false;
+static NSTimeInterval     g_last_tick = 0;
+
+// Touch catcher UIView (pass-through when menu hidden)
+@interface ACTouchView : UIView
 @end
-@implementation ACESPView
-- (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:f])) {
-        self.backgroundColor = UIColor.clearColor;
-        self.userInteractionEnabled = NO;
-        self.opaque = NO;
-        self.contentMode = UIViewContentModeRedraw;
-        _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
-        _link.preferredFramesPerSecond = 30;
-        [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    }
-    return self;
+@implementation ACTouchView
+
+- (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+    if (!g_s.menu_visible) return nil;
+    UIView* hit = [super hitTest:p withEvent:e];
+    return hit ? hit : self;
 }
-- (void)tick { [self setNeedsDisplay]; }
-- (void)dealloc { [_link invalidate]; }
 
-- (void)drawRect:(CGRect)rect {
-    if (!g_s.esp_enable) return;
-    CGContextRef cx = UIGraphicsGetCurrentContext();
-    if (!cx) return;
-    CGFloat W = self.bounds.size.width;
-    CGFloat H = self.bounds.size.height;
-
-    // Crosshair
-    if (g_s.draw_crosshair) {
-        CGContextSetStrokeColorWithColor(cx, [UIColor colorWithRed:1 green:0.3 blue:0.9 alpha:0.9].CGColor);
-        CGContextSetLineWidth(cx, 1.5);
-        CGFloat r = g_s.crosshair_point_size * 2.0f;
-        CGContextMoveToPoint(cx, W*0.5 - r, H*0.5);
-        CGContextAddLineToPoint(cx, W*0.5 + r, H*0.5);
-        CGContextMoveToPoint(cx, W*0.5, H*0.5 - r);
-        CGContextAddLineToPoint(cx, W*0.5, H*0.5 + r);
-        CGContextStrokePath(cx);
-    }
-
-    // FOV circle for aimbot
-    if (g_s.aim_enable && g_s.aim_fov > 10.0f) {
-        CGContextSetStrokeColorWithColor(cx, [UIColor colorWithRed:0.3 green:0.9 blue:1 alpha:0.35].CGColor);
-        CGContextSetLineWidth(cx, 1.0);
-        CGContextStrokeEllipseInRect(cx, CGRectMake(W*0.5 - g_s.aim_fov, H*0.5 - g_s.aim_fov, g_s.aim_fov*2, g_s.aim_fov*2));
-    }
-
-    // Debug: draw translations of unique affine matrices as pink dots
-    if (g_s.debug_mat_overlay && g_mats_lock && g_mats) {
-        [g_mats_lock lock];
-        std::vector<ACMat> snap = *g_mats;
-        [g_mats_lock unlock];
-        int drawn = 0;
-        CGContextSetFillColorWithColor(cx, [UIColor colorWithRed:0 green:1 blue:0.5 alpha:0.85].CGColor);
-        for (size_t i = 0; i < snap.size() && drawn < 60; i++) {
-            const ACMat& x = snap[i];
-            if (!isAffine(x.m)) continue;
-            // Display tx/ty at bottom
-            CGFloat px = 20 + (fmodf(fabsf(x.m[12]), 300.0f));
-            CGFloat py = H - 180 + (fmodf(fabsf(x.m[14]), 160.0f));
-            CGContextFillEllipseInRect(cx, CGRectMake(px-2, py-2, 4, 4));
-            drawn++;
-        }
-
-        // Status line
-        NSString* info = [NSString stringWithFormat:@"view=%@ proj=%@ mats=%zu",
-            g_have_view.load() ? @"Y" : @"N",
-            g_have_proj.load() ? @"Y" : @"N",
-            snap.size()];
-        NSDictionary* attrs = @{NSFontAttributeName:[UIFont fontWithName:@"Menlo" size:11],
-                                NSForegroundColorAttributeName:[UIColor colorWithRed:0 green:1 blue:0.5 alpha:1]};
-        [info drawAtPoint:CGPointMake(10, H - 30) withAttributes:attrs];
-    }
-
-    // Placeholder entity list hook: currently empty because entity list offset unknown.
-    // Once offsets are identified, iterate entities here and call ACworldToScreen.
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (!g_imgui_ready) return;
+    UITouch* t = [touches anyObject];
+    CGPoint p = [t locationInView:self];
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent((float)p.x, (float)p.y);
+    io.AddMouseButtonEvent(0, true);
+}
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (!g_imgui_ready) return;
+    UITouch* t = [touches anyObject];
+    CGPoint p = [t locationInView:self];
+    ImGui::GetIO().AddMousePosEvent((float)p.x, (float)p.y);
+}
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (!g_imgui_ready) return;
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+}
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (!g_imgui_ready) return;
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
 }
 @end
 
-// ============================================================
-// MENU UI — multi-section sidebar + tab + rows
-// ============================================================
-static UIWindow*   g_win    = nil;
-static UIView*     g_menu_root = nil;
-static ACESPView*  g_esp    = nil;
-static UIView*     g_content_host = nil;
-
+// Window that stays above app content
 @interface ACPassWindow : UIWindow
 @end
 @implementation ACPassWindow
@@ -371,486 +369,380 @@ static UIView*     g_content_host = nil;
 }
 @end
 
-static UIColor* COL_BG(void)        { return [UIColor colorWithWhite:0.05 alpha:0.96]; }
-static UIColor* COL_PANEL(void)     { return [UIColor colorWithWhite:0.09 alpha:1.0]; }
-static UIColor* COL_ROW(void)       { return [UIColor colorWithWhite:0.14 alpha:1.0]; }
-static UIColor* COL_ACCENT(void)    { return [UIColor colorWithRed:0.35 green:0.85 blue:0.95 alpha:1]; }
-static UIColor* COL_TEXT(void)      { return [UIColor whiteColor]; }
-static UIColor* COL_TEXT_DIM(void)  { return [UIColor colorWithWhite:0.6 alpha:1]; }
-static UIColor* COL_CHECK(void)     { return [UIColor colorWithRed:0.35 green:0.85 blue:0.95 alpha:1]; }
+// ============================================================
+// MENU RENDERING (ImGui)
+// ============================================================
 
-// -- Toggle row control
-@interface ACToggleRow : UIView
-@property (nonatomic, copy) NSString* key;
-@property (nonatomic, assign) bool* flagPtr;
-@property (nonatomic, strong) UILabel* titleLabel;
-@property (nonatomic, strong) UIView* box;
-@property (nonatomic, strong) UIView* dot;
-@end
-@implementation ACToggleRow
-- (instancetype)initWithTitle:(NSString*)t flag:(bool*)f {
-    if ((self = [super initWithFrame:CGRectZero])) {
-        _flagPtr = f;
-        _titleLabel = [UILabel new];
-        _titleLabel.text = t;
-        _titleLabel.textColor = COL_TEXT();
-        _titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        [self addSubview:_titleLabel];
-        _box = [UIView new];
-        _box.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
-        _box.layer.cornerRadius = 4;
-        [self addSubview:_box];
-        _dot = [UIView new];
-        _dot.backgroundColor = COL_CHECK();
-        _dot.layer.cornerRadius = 2;
-        [_box addSubview:_dot];
-        UITapGestureRecognizer* g = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped)];
-        [self addGestureRecognizer:g];
-        [self refresh];
+static void sectionVisuals(void) {
+    if (!ImGui::BeginTabBar("##visTabs")) return;
+    if (ImGui::BeginTabItem("ESP")) {
+        g_s.active_tab = 0;
+        ImGui::Checkbox("Enable ESP",        &g_s.esp_enable);
+        ImGui::Checkbox("Draw Boxes",        &g_s.draw_boxes);
+        ImGui::Checkbox("Draw Health",       &g_s.draw_health);
+        ImGui::Checkbox("Draw Names",        &g_s.draw_names);
+        ImGui::Checkbox("Draw Server ID",    &g_s.draw_server_id);
+        ImGui::Checkbox("Draw Enemy Weapon", &g_s.draw_enemy_weapon);
+        ImGui::Checkbox("Draw Distance",     &g_s.draw_distance);
+        ImGui::Checkbox("Head Marker",       &g_s.head_marker);
+        ImGui::Checkbox("Foot Ring 3D",      &g_s.foot_ring_3d);
+        ImGui::Checkbox("Draw Skeleton",     &g_s.draw_skeleton);
+        ImGui::Checkbox("Show Player Count", &g_s.show_player_count);
+        ImGui::Checkbox("Draw Snaplines",    &g_s.draw_snaplines);
+        ImGui::Checkbox("Offscreen Arrows",  &g_s.offscreen_arrows);
+        ImGui::Checkbox("Vehicle ESP",       &g_s.vehicle_esp);
+        ImGui::Checkbox("Threat Arc 360",    &g_s.threat_arc_360);
+        ImGui::Checkbox("Damage Numbers",    &g_s.damage_numbers);
+        ImGui::EndTabItem();
     }
-    return self;
-}
-- (void)layoutSubviews {
-    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
-    _box.frame = CGRectMake(6, (H-16)/2, 16, 16);
-    _dot.frame = CGRectMake(3, 3, 10, 10);
-    _titleLabel.frame = CGRectMake(32, 0, W - 40, H);
-}
-- (void)refresh {
-    _dot.hidden = !(_flagPtr && *_flagPtr);
-    _box.backgroundColor = (_flagPtr && *_flagPtr) ? [UIColor colorWithWhite:0.25 alpha:1] : [UIColor colorWithWhite:0.18 alpha:1];
-}
-- (void)tapped {
-    if (!_flagPtr) return;
-    *_flagPtr = !*_flagPtr;
-    [self refresh];
-    AC_saveSettings();
-}
-@end
-
-// -- Slider row
-@interface ACSliderRow : UIView
-@property (nonatomic, assign) float* valPtr;
-@property (nonatomic, assign) float vmin, vmax;
-@property (nonatomic, strong) UILabel* titleLabel;
-@property (nonatomic, strong) UILabel* valueLabel;
-@property (nonatomic, strong) UISlider* slider;
-@end
-@implementation ACSliderRow
-- (instancetype)initWithTitle:(NSString*)t value:(float*)v min:(float)mn max:(float)mx {
-    if ((self = [super initWithFrame:CGRectZero])) {
-        _valPtr = v; _vmin = mn; _vmax = mx;
-        _titleLabel = [UILabel new];
-        _titleLabel.text = t;
-        _titleLabel.textColor = COL_TEXT();
-        _titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        [self addSubview:_titleLabel];
-        _valueLabel = [UILabel new];
-        _valueLabel.textColor = COL_TEXT_DIM();
-        _valueLabel.font = [UIFont systemFontOfSize:11];
-        _valueLabel.textAlignment = NSTextAlignmentRight;
-        [self addSubview:_valueLabel];
-        _slider = [[UISlider alloc] init];
-        _slider.minimumValue = mn;
-        _slider.maximumValue = mx;
-        _slider.value = v ? *v : mn;
-        _slider.minimumTrackTintColor = COL_ACCENT();
-        _slider.thumbTintColor = [UIColor whiteColor];
-        [_slider addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
-        [self addSubview:_slider];
-        [self refresh];
+    if (ImGui::BeginTabItem("HUD")) {
+        ImGui::Checkbox("Show Player Count", &g_s.show_player_count);
+        ImGui::Checkbox("Damage Numbers",    &g_s.damage_numbers);
+        ImGui::EndTabItem();
     }
-    return self;
+    if (ImGui::BeginTabItem("Crosshair")) {
+        ImGui::Checkbox("Draw Crosshair",    &g_s.draw_crosshair);
+        ImGui::Checkbox("Reactive Crosshair", &g_s.reactive_crosshair);
+        ImGui::SliderFloat("Point Size", &g_s.crosshair_point_size, 1.0f, 10.0f);
+        ImGui::Checkbox("3D Waypoint Beacons", &g_s.waypoint_3d);
+        ImGui::Checkbox("3D GPS Ribbon",     &g_s.gps_ribbon);
+        ImGui::Checkbox("3D Movement Trail", &g_s.movement_trail);
+        ImGui::Checkbox("Proximity Alert",   &g_s.proximity_alert);
+        ImGui::SliderFloat("Alert Distance (m)", &g_s.alert_distance, 10.0f, 300.0f);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Filter")) {
+        ImGui::Checkbox("Hide Dead Players", &g_s.hide_dead);
+        ImGui::Checkbox("Only Armed Players", &g_s.only_armed);
+        ImGui::Checkbox("Highlight Tracked", &g_s.highlight_tracked);
+        ImGui::SliderFloat("ESP Range (m)",  &g_s.esp_range, 20.0f, 600.0f);
+        ImGui::Checkbox("Threat Color Mode", &g_s.threat_color_mode);
+        ImGui::Checkbox("Custom ESP Colors", &g_s.custom_esp_colors);
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
 }
-- (void)layoutSubviews {
-    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
-    _titleLabel.frame = CGRectMake(6, 2, W*0.55 - 10, H*0.5);
-    _valueLabel.frame = CGRectMake(W*0.55, 2, W*0.45 - 6, H*0.5);
-    _slider.frame = CGRectMake(6, H*0.5, W - 12, H*0.5);
+
+static void sectionAssistance(void) {
+    if (!ImGui::BeginTabBar("##asTabs")) return;
+    if (ImGui::BeginTabItem("General")) {
+        ImGui::Checkbox("Aimbot Enable",  &g_s.aim_enable);
+        ImGui::Checkbox("Silent Aim",     &g_s.aim_silent);
+        ImGui::Checkbox("Target Head",    &g_s.aim_target_head);
+        ImGui::SliderFloat("Aim FOV (px)", &g_s.aim_fov, 20.0f, 400.0f);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Weapons")) {
+        ImGui::Checkbox("Infinite Clip",  &g_s.infinite_clip);
+        ImGui::Checkbox("No Recoil",      &g_s.no_recoil);
+        ImGui::Checkbox("No Spread",      &g_s.no_spread);
+        ImGui::Checkbox("Fast Reload",    &g_s.fast_reload);
+        ImGui::Checkbox("Rapid Fire",     &g_s.rapid_fire);
+        ImGui::SliderFloat("Fire Rate",   &g_s.fire_rate, 0.5f, 10.0f);
+        ImGui::Checkbox("Extended Range", &g_s.extended_range);
+        ImGui::SliderFloat("Weapon Range (x)", &g_s.weapon_range, 1.0f, 10.0f);
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
 }
-- (void)refresh {
-    if (!_valPtr) return;
-    _valueLabel.text = [NSString stringWithFormat:@"%.2f", *_valPtr];
-    _slider.value = *_valPtr;
+
+static void sectionPlayer(void) {
+    if (!ImGui::BeginTabBar("##plTabs")) return;
+    if (ImGui::BeginTabItem("Movement")) {
+        ImGui::Checkbox("Player Hack",    &g_s.player_hack);
+        ImGui::SliderFloat("Player Speed (x)", &g_s.player_speed, 1.0f, 10.0f);
+        ImGui::Checkbox("Fly Hack",       &g_s.fly_hack);
+        ImGui::SliderFloat("Fly Speed (m/s)",  &g_s.fly_speed, 5.0f, 200.0f);
+        ImGui::Checkbox("No Fall / Anti-Ragdoll", &g_s.no_fall);
+        ImGui::Checkbox("Super Jump",     &g_s.super_jump);
+        ImGui::SliderFloat("Jump Height (m)",  &g_s.jump_height, 1.0f, 30.0f);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Camera")) {
+        ImGui::Checkbox("Draw Crosshair", &g_s.draw_crosshair);
+        ImGui::SliderFloat("Crosshair Size", &g_s.crosshair_point_size, 1.0f, 10.0f);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Vehicle")) {
+        ImGui::Checkbox("Vehicle Hack",   &g_s.vehicle_hack);
+        ImGui::SliderFloat("Vehicle Speed (x)", &g_s.vehicle_speed, 1.0f, 10.0f);
+        ImGui::SliderFloat("Acceleration (x)",  &g_s.acceleration, 1.0f, 10.0f);
+        ImGui::Checkbox("Instant Brake",  &g_s.instant_brake);
+        ImGui::Checkbox("Super Grip",     &g_s.super_grip);
+        ImGui::SliderFloat("Downforce (x)", &g_s.downforce, 1.0f, 10.0f);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("List")) {
+        ImGui::TextDisabled("Entity list offsets non trouves");
+        ImGui::TextDisabled("Active Debug Matrix (Misc) pour identification");
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
 }
-- (void)changed {
-    if (!_valPtr) return;
-    *_valPtr = _slider.value;
-    [self refresh];
-    AC_saveSettings();
+
+static void sectionTeleport(void) {
+    ImGui::TextDisabled("Teleport necessite le pointeur Player local.");
+    ImGui::TextDisabled("Active Debug Matrix pour identifier.");
 }
-@end
 
-// -- Section definitions
-struct ACSection {
-    NSString* name;
-    NSString* glyph;
-};
-static ACSection kSections[] = {
-    {@"Visuals",    @"V"},
-    {@"Assistance", @"+"},
-    {@"Player",     @"P"},
-    {@"Teleport",   @"T"},
-    {@"World",      @"W"},
-    {@"Misc",       @"M"},
-    {@"Customize",  @"C"},
-};
-static const int kSectionsCount = sizeof(kSections)/sizeof(kSections[0]);
+static void sectionWorld(void) {
+    if (!ImGui::BeginTabBar("##wrTabs")) return;
+    if (ImGui::BeginTabItem("Sky & Time")) {
+        ImGui::Checkbox("Sky Changer",    &g_s.sky_changer);
+        ImGui::Checkbox("Sky Gradient",   &g_s.sky_gradient);
+        ImGui::SliderFloat("Sky Sensitivity", &g_s.sky_sensitivity, 0.0f, 1.0f);
+        ImGui::Checkbox("Time Changer",   &g_s.time_changer);
+        ImGui::SliderFloat("Time of Day (h)", &g_s.time_of_day, 0.0f, 24.0f);
+        ImGui::Checkbox("Auto Time Cycle", &g_s.auto_time_cycle);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Vision & FX")) {
+        ImGui::Checkbox("Night Vision",   &g_s.night_vision);
+        ImGui::SliderFloat("Boost Strength", &g_s.boost_strength, 0.0f, 2.0f);
+        ImGui::Checkbox("Ambient Tint",   &g_s.ambient_tint);
+        ImGui::SliderFloat("Tint Strength", &g_s.tint_strength, 0.0f, 1.0f);
+        ImGui::Checkbox("Cinematic Vignette", &g_s.cinematic_vignette);
+        ImGui::Checkbox("Sharpness Boost", &g_s.sharpness_boost);
+        ImGui::Checkbox("View Distance",  &g_s.view_distance_toggle);
+        ImGui::SliderFloat("Render Distance (m)", &g_s.render_distance, 50.0f, 1000.0f);
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+}
 
-// Build the right-side content pane for a given section/tab
-static void ACbuildContent(UIView* host) {
-    for (UIView* sub in [host.subviews copy]) [sub removeFromSuperview];
+static void sectionMisc(void) {
+    ImGui::SeparatorText("DEBUG");
+    ImGui::Checkbox("Matrix Debug Overlay", &g_s.debug_mat_overlay);
+    ImGui::TextDisabled("Dessine translations des matrices affines.");
+    ImGui::TextDisabled("Celle qui bouge quand tu marches = view matrix.");
+    ImGui::Separator();
+    ImGui::Text("FC image found: %s", g_fc_found.load() ? "YES" : "NO");
+    ImGui::Text("FC slide: 0x%lx", (long)g_fc_slide);
+    ImGui::Text("View captured: %s  Proj: %s",
+        g_have_view.load() ? "Y" : "N", g_have_proj.load() ? "Y" : "N");
+    ImGui::Text("JPH::Update sym: %p", g_jph_update);
+    ImGui::Text("JPH::Body::GetPos: %p", g_jph_body_get_pos);
+    ImGui::Separator();
+    ImGui::SeparatorText("LOG");
+    [g_log_lock lock];
+    for (NSString* line in g_log_lines) {
+        ImGui::TextUnformatted([line UTF8String]);
+    }
+    [g_log_lock unlock];
+}
 
-    CGFloat W = host.bounds.size.width;
-    __block CGFloat yCursor = 8;
-    const CGFloat rowH = 26;
-    const CGFloat gap = 2;
+static void sectionCustomize(void) {
+    ImGui::TextDisabled("Appearance / Graphics / Hitmarkers — v11.1");
+}
 
-    auto addToggle = ^(NSString* title, bool* ptr){
-        ACToggleRow* r = [[ACToggleRow alloc] initWithTitle:title flag:ptr];
-        r.frame = CGRectMake(0, yCursor, W, rowH);
-        [host addSubview:r];
-        yCursor += rowH + gap;
+static void drawMenu(void) {
+    if (!g_s.menu_visible) return;
+
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    float W = ds.x < 720 ? ds.x - 40 : 680;
+    float H = ds.y < 520 ? ds.y - 80 : 460;
+
+    ImGui::SetNextWindowSize(ImVec2(W, H), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2((ds.x - W) * 0.5f, (ds.y - H) * 0.5f), ImGuiCond_FirstUseEver);
+
+    if (!ImGui::Begin("ACscript v11 - Built by Olivia", &g_s.menu_visible,
+                      ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+
+    ImGui::BeginChild("##sidebar", ImVec2(130, 0), true);
+    const char* sections[] = {
+        "Visuals", "Assistance", "Player", "Teleport", "World", "Misc", "Customize"
     };
-    auto addSlider = ^(NSString* title, float* ptr, float mn, float mx){
-        ACSliderRow* r = [[ACSliderRow alloc] initWithTitle:title value:ptr min:mn max:mx];
-        r.frame = CGRectMake(0, yCursor, W, rowH * 1.6f);
-        [host addSubview:r];
-        yCursor += rowH * 1.6f + gap;
-    };
-    auto addHeader = ^(NSString* title){
-        UILabel* l = [UILabel new];
-        l.text = [title uppercaseString];
-        l.textColor = COL_ACCENT();
-        l.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
-        l.frame = CGRectMake(6, yCursor, W-12, 18);
-        [host addSubview:l];
-        yCursor += 20;
-    };
-
-    int sec = g_s.active_section;
-    int tab = g_s.active_tab;
-
-    if (sec == 0) { // Visuals: ESP / HUD / Crosshair / Filter
-        if (tab == 0) {
-            addHeader(@"ESP");
-            addToggle(@"Enable ESP",        &g_s.esp_enable);
-            addToggle(@"Draw Boxes",        &g_s.draw_boxes);
-            addToggle(@"Draw Health",       &g_s.draw_health);
-            addToggle(@"Draw Names",        &g_s.draw_names);
-            addToggle(@"Draw Server ID",    &g_s.draw_server_id);
-            addToggle(@"Draw Enemy Weapon", &g_s.draw_enemy_weapon);
-            addToggle(@"Draw Distance",     &g_s.draw_distance);
-            addToggle(@"Head Marker",       &g_s.head_marker);
-            addToggle(@"Foot Ring 3D",      &g_s.foot_ring_3d);
-            addToggle(@"Draw Skeleton",     &g_s.draw_skeleton);
-            addToggle(@"Show Player Count", &g_s.show_player_count);
-            addToggle(@"Draw Snaplines",    &g_s.draw_snaplines);
-            addToggle(@"Offscreen Arrows",  &g_s.offscreen_arrows);
-            addToggle(@"Vehicle ESP",       &g_s.vehicle_esp);
-            addToggle(@"Threat Arc 360°",   &g_s.threat_arc_360);
-            addToggle(@"Damage Numbers",    &g_s.damage_numbers);
-        } else if (tab == 1) {
-            addHeader(@"HUD");
-            addToggle(@"Show Player Count", &g_s.show_player_count);
-            addToggle(@"Damage Numbers",    &g_s.damage_numbers);
-        } else if (tab == 2) {
-            addHeader(@"CROSSHAIR");
-            addToggle(@"Draw Crosshair",    &g_s.draw_crosshair);
-            addToggle(@"Reactive",          &g_s.reactive_crosshair);
-            addSlider(@"Point Size",        &g_s.crosshair_point_size, 1.0f, 10.0f);
-            addToggle(@"3D Waypoint Beacons", &g_s.waypoint_3d);
-            addToggle(@"3D GPS Ribbon",     &g_s.gps_ribbon);
-            addToggle(@"3D Movement Trail", &g_s.movement_trail);
-            addToggle(@"Proximity Alert",   &g_s.proximity_alert);
-            addSlider(@"Alert Distance (m)", &g_s.alert_distance, 10.0f, 300.0f);
-        } else if (tab == 3) {
-            addHeader(@"FILTER");
-            addToggle(@"Hide Dead Players", &g_s.hide_dead);
-            addToggle(@"Only Armed Players", &g_s.only_armed);
-            addToggle(@"Highlight Tracked", &g_s.highlight_tracked);
-            addSlider(@"ESP Range (m)",     &g_s.esp_range, 20.0f, 600.0f);
-            addToggle(@"Threat Color Mode", &g_s.threat_color_mode);
-            addToggle(@"Custom ESP Colors", &g_s.custom_esp_colors);
+    for (int i = 0; i < 7; i++) {
+        if (ImGui::Selectable(sections[i], g_s.active_section == i, 0, ImVec2(0, 26))) {
+            g_s.active_section = i;
+            g_s.active_tab = 0;
+            AC_saveSettings();
         }
-    } else if (sec == 1) { // Assistance: General / Weapons
-        if (tab == 0) {
-            addHeader(@"GENERAL");
-            addToggle(@"Aimbot Enable",     &g_s.aim_enable);
-            addToggle(@"Silent Aim",        &g_s.aim_silent);
-            addToggle(@"Target Head",       &g_s.aim_target_head);
-            addSlider(@"Aim FOV (px)",      &g_s.aim_fov, 20.0f, 400.0f);
-        } else {
-            addHeader(@"WEAPONS");
-            addToggle(@"Infinite Clip",     &g_s.infinite_clip);
-            addToggle(@"No Recoil",         &g_s.no_recoil);
-            addToggle(@"No Spread",         &g_s.no_spread);
-            addToggle(@"Fast Reload",       &g_s.fast_reload);
-            addToggle(@"Rapid Fire",        &g_s.rapid_fire);
-            addSlider(@"Fire Rate",         &g_s.fire_rate, 0.5f, 10.0f);
-            addToggle(@"Extended Range",    &g_s.extended_range);
-            addSlider(@"Weapon Range (x)",  &g_s.weapon_range, 1.0f, 10.0f);
-        }
-    } else if (sec == 2) { // Player: Movement / Camera / Vehicle / List
-        if (tab == 0) {
-            addHeader(@"MOVEMENT");
-            addToggle(@"Player Hack",       &g_s.player_hack);
-            addSlider(@"Player Speed (x)",  &g_s.player_speed, 1.0f, 10.0f);
-            addToggle(@"Fly Hack",          &g_s.fly_hack);
-            addSlider(@"Fly Speed (m/s)",   &g_s.fly_speed, 5.0f, 200.0f);
-            addToggle(@"No Fall / Anti-Ragdoll", &g_s.no_fall);
-            addToggle(@"Super Jump",        &g_s.super_jump);
-            addSlider(@"Jump Height (m)",   &g_s.jump_height, 1.0f, 30.0f);
-        } else if (tab == 1) {
-            addHeader(@"CAMERA");
-            addToggle(@"Draw Crosshair",    &g_s.draw_crosshair);
-            addSlider(@"Crosshair Size",    &g_s.crosshair_point_size, 1.0f, 10.0f);
-        } else if (tab == 2) {
-            addHeader(@"VEHICLE");
-            addToggle(@"Vehicle Hack",      &g_s.vehicle_hack);
-            addSlider(@"Vehicle Speed (x)", &g_s.vehicle_speed, 1.0f, 10.0f);
-            addSlider(@"Acceleration (x)",  &g_s.acceleration, 1.0f, 10.0f);
-            addToggle(@"Instant Brake",     &g_s.instant_brake);
-            addToggle(@"Super Grip",        &g_s.super_grip);
-            addSlider(@"Downforce (x)",     &g_s.downforce, 1.0f, 10.0f);
-        } else if (tab == 3) {
-            addHeader(@"PLAYER LIST");
-            UILabel* empty = [UILabel new];
-            empty.text = @"— entity list offsets non trouvés —\nActive Debug Matrix overlay (Misc)\npour aider l'identification.";
-            empty.textColor = COL_TEXT_DIM();
-            empty.font = [UIFont systemFontOfSize:11];
-            empty.numberOfLines = 0;
-            empty.frame = CGRectMake(6, yCursor, W-12, 80);
-            [host addSubview:empty];
-        }
-    } else if (sec == 3) { // Teleport
-        addHeader(@"TELEPORT");
-        UILabel* l = [UILabel new];
-        l.text = @"Teleport nécessite le pointeur Player.\nIdentification en cours.";
-        l.textColor = COL_TEXT_DIM();
-        l.font = [UIFont systemFontOfSize:11];
-        l.numberOfLines = 0;
-        l.frame = CGRectMake(6, yCursor, W-12, 60);
-        [host addSubview:l];
-    } else if (sec == 4) { // World
-        if (tab == 0) {
-            addHeader(@"SKY & TIME");
-            addToggle(@"Sky Changer",       &g_s.sky_changer);
-            addToggle(@"Sky Gradient",      &g_s.sky_gradient);
-            addSlider(@"Sky Sensitivity",   &g_s.sky_sensitivity, 0.0f, 1.0f);
-            addToggle(@"Time Changer",      &g_s.time_changer);
-            addSlider(@"Time of Day (h)",   &g_s.time_of_day, 0.0f, 24.0f);
-            addToggle(@"Auto Time Cycle",   &g_s.auto_time_cycle);
-        } else {
-            addHeader(@"VISION & FX");
-            addToggle(@"Night Vision",      &g_s.night_vision);
-            addSlider(@"Boost Strength",    &g_s.boost_strength, 0.0f, 2.0f);
-            addToggle(@"Ambient Tint",      &g_s.ambient_tint);
-            addSlider(@"Tint Strength",     &g_s.tint_strength, 0.0f, 1.0f);
-            addToggle(@"Cinematic Vignette", &g_s.cinematic_vignette);
-            addToggle(@"Sharpness Boost",   &g_s.sharpness_boost);
-            addToggle(@"View Distance",     &g_s.view_distance_toggle);
-            addSlider(@"Render Distance (m)", &g_s.render_distance, 50.0f, 1000.0f);
-        }
-    } else if (sec == 5) { // Misc
-        addHeader(@"DEBUG");
-        addToggle(@"Matrix Debug Overlay", &g_s.debug_mat_overlay);
-        UILabel* l = [UILabel new];
-        l.text = @"Debug overlay dessine translations\ndes matrices affines en points verts.\nUtile pour identifier View matrix.";
-        l.textColor = COL_TEXT_DIM();
-        l.font = [UIFont systemFontOfSize:10];
-        l.numberOfLines = 0;
-        l.frame = CGRectMake(6, yCursor, W-12, 50);
-        [host addSubview:l];
-    } else if (sec == 6) { // Customize
-        addHeader(@"APPEARANCE");
-        UILabel* l = [UILabel new];
-        l.text = @"Customize UI arrive en v10.1";
-        l.textColor = COL_TEXT_DIM();
-        l.font = [UIFont systemFontOfSize:11];
-        l.frame = CGRectMake(6, yCursor, W-12, 30);
-        [host addSubview:l];
     }
-}
+    ImGui::EndChild();
 
-// -- Section button
-@interface ACSectionBtn : UIButton
-@property (nonatomic, assign) int sectionIndex;
-@end
-@implementation ACSectionBtn @end
+    ImGui::SameLine();
 
-@interface ACTabBtn : UIButton
-@property (nonatomic, assign) int tabIndex;
-@end
-@implementation ACTabBtn @end
-
-@class ACMenuBuilder;
-static ACMenuBuilder* g_menu = nil;
-
-@interface ACMenuBuilder : NSObject
-- (void)buildInRoot:(UIView*)root;
-- (void)refreshTabs;
-- (void)refreshContent;
-- (void)onSectionTapped:(ACSectionBtn*)b;
-- (void)onTabTapped:(ACTabBtn*)b;
-@property (nonatomic, weak) UIView* sidebar;
-@property (nonatomic, weak) UIView* tabBar;
-@property (nonatomic, weak) UIView* contentHost;
-@end
-@implementation ACMenuBuilder
-- (void)buildInRoot:(UIView*)root {
-    for (UIView* sub in [root.subviews copy]) [sub removeFromSuperview];
-    root.backgroundColor = COL_BG();
-    root.layer.cornerRadius = 10;
-    root.layer.borderColor = [UIColor colorWithWhite:0.2 alpha:1].CGColor;
-    root.layer.borderWidth = 1;
-    root.clipsToBounds = YES;
-
-    CGFloat W = root.bounds.size.width;
-    CGFloat H = root.bounds.size.height;
-
-    // Title bar
-    UILabel* title = [UILabel new];
-    title.text = @"  ACscript";
-    title.textColor = COL_TEXT();
-    title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-    title.frame = CGRectMake(0, 0, W, 30);
-    title.backgroundColor = COL_PANEL();
-    [root addSubview:title];
-
-    // Close button
-    UIButton* close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(W - 34, 4, 26, 22);
-    [close setTitle:@"✕" forState:UIControlStateNormal];
-    [close setTitleColor:COL_TEXT_DIM() forState:UIControlStateNormal];
-    close.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-    [close addTarget:self action:@selector(hideMenu) forControlEvents:UIControlEventTouchUpInside];
-    [root addSubview:close];
-
-    // Sidebar
-    const CGFloat SIDEBAR_W = 110;
-    UIView* sidebar = [[UIView alloc] initWithFrame:CGRectMake(0, 30, SIDEBAR_W, H - 30)];
-    sidebar.backgroundColor = COL_PANEL();
-    [root addSubview:sidebar];
-    self.sidebar = sidebar;
-
-    for (int i = 0; i < kSectionsCount; i++) {
-        ACSectionBtn* b = [ACSectionBtn buttonWithType:UIButtonTypeSystem];
-        b.sectionIndex = i;
-        b.frame = CGRectMake(0, i * 34, SIDEBAR_W, 32);
-        [b setTitle:[NSString stringWithFormat:@"  %@", kSections[i].name] forState:UIControlStateNormal];
-        [b setTitleColor:(i == g_s.active_section ? COL_ACCENT() : COL_TEXT_DIM()) forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:12 weight:(i == g_s.active_section ? UIFontWeightBold : UIFontWeightRegular)];
-        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        b.backgroundColor = (i == g_s.active_section) ? COL_ROW() : [UIColor clearColor];
-        [b addTarget:self action:@selector(onSectionTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [sidebar addSubview:b];
+    ImGui::BeginChild("##content", ImVec2(0, 0), false);
+    switch (g_s.active_section) {
+        case 0: sectionVisuals();    break;
+        case 1: sectionAssistance(); break;
+        case 2: sectionPlayer();     break;
+        case 3: sectionTeleport();   break;
+        case 4: sectionWorld();      break;
+        case 5: sectionMisc();       break;
+        case 6: sectionCustomize();  break;
     }
+    ImGui::EndChild();
 
-    // Tab bar
-    const CGFloat TABBAR_H = 32;
-    UIView* tabBar = [[UIView alloc] initWithFrame:CGRectMake(SIDEBAR_W, 30, W - SIDEBAR_W, TABBAR_H)];
-    tabBar.backgroundColor = COL_PANEL();
-    [root addSubview:tabBar];
-    self.tabBar = tabBar;
+    ImGui::End();
 
-    // Content host (scrollable)
-    UIScrollView* sv = [[UIScrollView alloc] initWithFrame:CGRectMake(SIDEBAR_W, 30 + TABBAR_H, W - SIDEBAR_W, H - 30 - TABBAR_H)];
-    sv.backgroundColor = COL_BG();
-    sv.alwaysBounceVertical = YES;
-    [root addSubview:sv];
-    UIView* host = [[UIView alloc] initWithFrame:CGRectMake(0, 0, sv.bounds.size.width, 1200)];
-    host.backgroundColor = COL_BG();
-    [sv addSubview:host];
-    sv.contentSize = CGSizeMake(sv.bounds.size.width, 1200);
-    self.contentHost = host;
-
-    [self refreshTabs];
-    [self refreshContent];
-}
-
-- (NSArray<NSString*>*)tabsForSection:(int)sec {
-    switch (sec) {
-        case 0: return @[@"ESP", @"HUD", @"Crosshair", @"Filter"];
-        case 1: return @[@"General", @"Weapons"];
-        case 2: return @[@"Movement", @"Camera", @"Vehicle", @"List"];
-        case 3: return @[@"Teleport"];
-        case 4: return @[@"Sky & Time", @"Vision & FX"];
-        case 5: return @[@"Settings", @"Profiles"];
-        case 6: return @[@"Appearance", @"Graphics", @"Hitmarkers"];
-    }
-    return @[];
-}
-
-- (void)refreshTabs {
-    UIView* tb = self.tabBar;
-    if (!tb) return;
-    for (UIView* v in [tb.subviews copy]) [v removeFromSuperview];
-    NSArray<NSString*>* tabs = [self tabsForSection:g_s.active_section];
-    if (g_s.active_tab >= (int)tabs.count) g_s.active_tab = 0;
-    CGFloat W = tb.bounds.size.width;
-    CGFloat btnW = MIN(90, W / MAX(1, (int)tabs.count));
-    for (int i = 0; i < (int)tabs.count; i++) {
-        ACTabBtn* t = [ACTabBtn buttonWithType:UIButtonTypeSystem];
-        t.tabIndex = i;
-        t.frame = CGRectMake(i * btnW, 0, btnW, tb.bounds.size.height);
-        [t setTitle:tabs[i] forState:UIControlStateNormal];
-        [t setTitleColor:(i == g_s.active_tab ? COL_TEXT() : COL_TEXT_DIM()) forState:UIControlStateNormal];
-        t.titleLabel.font = [UIFont systemFontOfSize:12 weight:(i == g_s.active_tab ? UIFontWeightBold : UIFontWeightRegular)];
-        if (i == g_s.active_tab) {
-            UIView* bar = [[UIView alloc] initWithFrame:CGRectMake(0, tb.bounds.size.height - 2, btnW, 2)];
-            bar.backgroundColor = COL_ACCENT();
-            [t addSubview:bar];
-        }
-        [t addTarget:self action:@selector(onTabTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [tb addSubview:t];
-    }
-}
-
-- (void)refreshContent {
-    if (self.contentHost) ACbuildContent(self.contentHost);
-}
-
-- (void)onSectionTapped:(ACSectionBtn*)b {
-    g_s.active_section = b.sectionIndex;
-    g_s.active_tab = 0;
     AC_saveSettings();
-    [self buildInRoot:g_menu_root];
 }
-- (void)onTabTapped:(ACTabBtn*)b {
-    g_s.active_tab = b.tabIndex;
-    AC_saveSettings();
-    [self refreshTabs];
-    [self refreshContent];
-}
-- (void)hideMenu {
-    g_s.menu_visible = false;
-    AC_saveSettings();
-    g_menu_root.hidden = YES;
-}
-@end
 
 // ============================================================
-// TRIPLE-TAP GESTURE to toggle menu
+// ESP OVERLAY (ImGui foreground draw list)
 // ============================================================
-@interface ACGestureDelegate : NSObject <UIGestureRecognizerDelegate>
-+ (void)onTripleTap;
+static void drawESP(void) {
+    if (!g_s.esp_enable) return;
+    ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImVec2 ds = io.DisplaySize;
+    ImVec2 center(ds.x * 0.5f, ds.y * 0.5f);
+
+    if (g_s.draw_crosshair) {
+        float r = g_s.crosshair_point_size * 2.0f;
+        ImU32 col = IM_COL32(255, 80, 230, 230);
+        dl->AddLine(ImVec2(center.x - r, center.y), ImVec2(center.x + r, center.y), col, 1.5f);
+        dl->AddLine(ImVec2(center.x, center.y - r), ImVec2(center.x, center.y + r), col, 1.5f);
+    }
+
+    if (g_s.aim_enable) {
+        ImU32 col = IM_COL32(80, 230, 255, 90);
+        dl->AddCircle(center, g_s.aim_fov, col, 48, 1.0f);
+    }
+
+    if (g_s.debug_mat_overlay && g_mats_lock && g_mats) {
+        [g_mats_lock lock];
+        std::vector<ACMat> snap = *g_mats;
+        [g_mats_lock unlock];
+        int drawn = 0;
+        ImU32 col = IM_COL32(0, 255, 128, 220);
+        for (size_t i = 0; i < snap.size() && drawn < 80; i++) {
+            const ACMat& x = snap[i];
+            if (!isAffine(x.m)) continue;
+            float px = 20 + fmodf(fabsf(x.m[12]), ds.x - 40);
+            float py = ds.y - 180 + fmodf(fabsf(x.m[14]), 160.0f);
+            dl->AddCircleFilled(ImVec2(px, py), 2.5f, col);
+            drawn++;
+        }
+        char buf[128];
+        snprintf(buf, sizeof(buf), "view=%s proj=%s mats=%zu",
+            g_have_view.load() ? "Y" : "N",
+            g_have_proj.load() ? "Y" : "N", snap.size());
+        dl->AddText(ImVec2(10, ds.y - 30), IM_COL32(0, 255, 128, 255), buf);
+    }
+}
+
+// ============================================================
+// FLOATING MENU BUTTON (UIKit, independent of ImGui)
+// ============================================================
+@interface ACBtnDelegate : NSObject
++ (void)toggle;
 @end
-@implementation ACGestureDelegate
-+ (void)onTripleTap {
+@implementation ACBtnDelegate
++ (void)toggle {
     g_s.menu_visible = !g_s.menu_visible;
     AC_saveSettings();
-    if (!g_menu_root) return;
-    g_menu_root.hidden = !g_s.menu_visible;
-    if (g_s.menu_visible && g_menu) [g_menu buildInRoot:g_menu_root];
 }
 @end
+
+// ============================================================
+// IMGUI STYLE
+// ============================================================
+static void ACapplyStyle(void) {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 10.0f;
+    s.ChildRounding = 8.0f;
+    s.FrameRounding = 6.0f;
+    s.GrabRounding = 6.0f;
+    s.ScrollbarRounding = 8.0f;
+    s.TabRounding = 6.0f;
+    s.WindowPadding = ImVec2(10, 10);
+    s.FramePadding = ImVec2(8, 5);
+    s.ItemSpacing = ImVec2(8, 6);
+    s.WindowBorderSize = 1.0f;
+    s.FrameBorderSize = 0.0f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text]                  = ImVec4(0.92f, 0.92f, 0.95f, 1.00f);
+    c[ImGuiCol_TextDisabled]          = ImVec4(0.55f, 0.55f, 0.60f, 1.00f);
+    c[ImGuiCol_WindowBg]              = ImVec4(0.06f, 0.06f, 0.08f, 0.96f);
+    c[ImGuiCol_ChildBg]               = ImVec4(0.09f, 0.09f, 0.11f, 1.00f);
+    c[ImGuiCol_PopupBg]               = ImVec4(0.08f, 0.08f, 0.10f, 0.96f);
+    c[ImGuiCol_Border]                = ImVec4(0.20f, 0.20f, 0.24f, 1.00f);
+    c[ImGuiCol_FrameBg]               = ImVec4(0.14f, 0.14f, 0.18f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]        = ImVec4(0.20f, 0.20f, 0.26f, 1.00f);
+    c[ImGuiCol_FrameBgActive]         = ImVec4(0.26f, 0.26f, 0.32f, 1.00f);
+    c[ImGuiCol_TitleBg]               = ImVec4(0.09f, 0.09f, 0.11f, 1.00f);
+    c[ImGuiCol_TitleBgActive]         = ImVec4(0.12f, 0.12f, 0.15f, 1.00f);
+    c[ImGuiCol_CheckMark]             = ImVec4(0.35f, 0.85f, 0.95f, 1.00f);
+    c[ImGuiCol_SliderGrab]            = ImVec4(0.35f, 0.85f, 0.95f, 1.00f);
+    c[ImGuiCol_SliderGrabActive]      = ImVec4(0.55f, 0.95f, 1.00f, 1.00f);
+    c[ImGuiCol_Button]                = ImVec4(0.18f, 0.18f, 0.22f, 1.00f);
+    c[ImGuiCol_ButtonHovered]         = ImVec4(0.25f, 0.25f, 0.30f, 1.00f);
+    c[ImGuiCol_ButtonActive]          = ImVec4(0.35f, 0.85f, 0.95f, 1.00f);
+    c[ImGuiCol_Header]                = ImVec4(0.20f, 0.20f, 0.26f, 1.00f);
+    c[ImGuiCol_HeaderHovered]         = ImVec4(0.26f, 0.26f, 0.32f, 1.00f);
+    c[ImGuiCol_HeaderActive]          = ImVec4(0.30f, 0.40f, 0.55f, 1.00f);
+    c[ImGuiCol_Tab]                   = ImVec4(0.14f, 0.14f, 0.18f, 1.00f);
+    c[ImGuiCol_TabHovered]            = ImVec4(0.26f, 0.26f, 0.32f, 1.00f);
+    c[ImGuiCol_TabActive]             = ImVec4(0.20f, 0.30f, 0.45f, 1.00f);
+    c[ImGuiCol_Separator]             = ImVec4(0.20f, 0.20f, 0.24f, 1.00f);
+}
+
+// ============================================================
+// TICKER (CADisplayLink -> ImGui frame)
+// ============================================================
+@interface ACTicker : NSObject
+- (void)tick:(CADisplayLink*)link;
+@end
+@implementation ACTicker
+- (void)tick:(CADisplayLink*)link {
+    if (!g_imgui_ready) return;
+    @autoreleasepool {
+        if (!g_overlay_layer || !g_queue) return;
+
+        CGFloat scale = [UIScreen mainScreen].scale;
+        CGSize vSize = g_metal_view.bounds.size;
+        g_overlay_layer.frame = g_metal_view.bounds;
+        g_overlay_layer.drawableSize = CGSizeMake(vSize.width * scale, vSize.height * scale);
+
+        id<CAMetalDrawable> drawable = [g_overlay_layer nextDrawable];
+        if (!drawable) return;
+
+        ImGuiIO& io = ImGui::GetIO();
+        NSTimeInterval now = link.targetTimestamp;
+        io.DeltaTime = (g_last_tick > 0) ? (float)(now - g_last_tick) : (1.0f / 60.0f);
+        if (io.DeltaTime <= 0.0f || io.DeltaTime > 1.0f) io.DeltaTime = 1.0f / 60.0f;
+        g_last_tick = now;
+        io.DisplaySize = ImVec2((float)vSize.width, (float)vSize.height);
+        io.DisplayFramebufferScale = ImVec2((float)scale, (float)scale);
+
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor new];
+        rpd.colorAttachments[0].texture = drawable.texture;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+
+        ImGui_ImplMetal_NewFrame(rpd);
+        ImGui::NewFrame();
+
+        drawESP();
+        drawMenu();
+
+        ImGui::Render();
+        g_in_our_render.store(true);
+        ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
+        g_in_our_render.store(false);
+
+        [enc endEncoding];
+        [cb presentDrawable:drawable];
+        [cb commit];
+    }
+}
+@end
+static ACTicker* g_ticker = nil;
 
 // ============================================================
 // OVERLAY SETUP
 // ============================================================
-static UIView* g_tap_catcher = nil;
-
 static void ACMakeOverlay(void) {
     UIScene* sc = [[UIApplication sharedApplication].connectedScenes anyObject];
     if (![sc isKindOfClass:[UIWindowScene class]]) return;
@@ -863,35 +755,32 @@ static void ACMakeOverlay(void) {
     UIViewController* vc = [UIViewController new];
     vc.view.backgroundColor = UIColor.clearColor;
     g_win.rootViewController = vc;
+
     CGFloat W = g_win.bounds.size.width;
     CGFloat H = g_win.bounds.size.height;
+    CGFloat scale = [UIScreen mainScreen].scale;
 
-    // ESP view (full screen, user interaction off)
-    g_esp = [[ACESPView alloc] initWithFrame:CGRectMake(0, 0, W, H)];
-    [vc.view addSubview:g_esp];
+    // Metal device + layer
+    g_device = MTLCreateSystemDefaultDevice();
+    g_queue = [g_device newCommandQueue];
 
-    // Log label (debug, top-left small)
-    g_log_label = [[UILabel alloc] initWithFrame:CGRectMake(6, 40, 300, 180)];
-    g_log_label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-    g_log_label.textColor = [UIColor colorWithRed:1 green:0.4 blue:0.85 alpha:1];
-    g_log_label.font = [UIFont fontWithName:@"Menlo" size:9];
-    g_log_label.numberOfLines = 0;
-    g_log_label.layer.cornerRadius = 4;
-    g_log_label.clipsToBounds = YES;
-    g_log_label.userInteractionEnabled = NO;
-    [vc.view addSubview:g_log_label];
+    g_metal_view = [[ACTouchView alloc] initWithFrame:CGRectMake(0, 0, W, H)];
+    g_metal_view.backgroundColor = UIColor.clearColor;
+    g_metal_view.opaque = NO;
+    g_metal_view.multipleTouchEnabled = YES;
+    [vc.view addSubview:g_metal_view];
 
-    // Menu root
-    CGFloat MW = MIN(560, W - 40);
-    CGFloat MH = MIN(400, H - 100);
-    g_menu_root = [[UIView alloc] initWithFrame:CGRectMake((W - MW)/2, (H - MH)/2, MW, MH)];
-    g_menu_root.hidden = !g_s.menu_visible;
-    [vc.view addSubview:g_menu_root];
+    g_overlay_layer = [CAMetalLayer layer];
+    g_overlay_layer.device = g_device;
+    g_overlay_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    g_overlay_layer.framebufferOnly = YES;
+    g_overlay_layer.opaque = NO;
+    g_overlay_layer.presentsWithTransaction = NO;
+    g_overlay_layer.frame = g_metal_view.bounds;
+    g_overlay_layer.drawableSize = CGSizeMake(W * scale, H * scale);
+    [g_metal_view.layer addSublayer:g_overlay_layer];
 
-    g_menu = [ACMenuBuilder new];
-    [g_menu buildInRoot:g_menu_root];
-
-    // Floating MENU button (bottom-right)
+    // Menu floating button
     UIButton* mbtn = [UIButton buttonWithType:UIButtonTypeSystem];
     mbtn.frame = CGRectMake(W - 76, H - 110, 60, 36);
     [mbtn setTitle:@"MENU" forState:UIControlStateNormal];
@@ -899,17 +788,34 @@ static void ACMakeOverlay(void) {
     mbtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
     mbtn.backgroundColor = [UIColor colorWithRed:0.35 green:0.85 blue:0.95 alpha:0.9];
     mbtn.layer.cornerRadius = 6;
-    [mbtn addTarget:[ACGestureDelegate class] action:@selector(onTripleTap) forControlEvents:UIControlEventTouchUpInside];
+    [mbtn addTarget:[ACBtnDelegate class] action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
     [vc.view addSubview:mbtn];
 
-    // Triple-tap (3 fingers) anywhere to toggle menu
-    UITapGestureRecognizer* tri = [[UITapGestureRecognizer alloc] initWithTarget:[ACGestureDelegate class] action:@selector(onTripleTap)];
+    // 3-finger tap toggles too
+    UITapGestureRecognizer* tri = [[UITapGestureRecognizer alloc] initWithTarget:[ACBtnDelegate class] action:@selector(toggle)];
     tri.numberOfTouchesRequired = 3;
-    tri.numberOfTapsRequired = 1;
     [vc.view addGestureRecognizer:tri];
 
-    ACLog(@"=== ACscript v10.0 ===");
-    ACLog(@"menu %@", g_s.menu_visible ? @"OPEN" : @"caché (3-doigts tap ou MENU)");
+    // Init ImGui
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.DisplaySize = ImVec2((float)W, (float)H);
+    io.DisplayFramebufferScale = ImVec2((float)scale, (float)scale);
+    io.FontGlobalScale = 1.3f;
+    ACapplyStyle();
+    ImGui_ImplMetal_Init(g_device);
+    g_imgui_ready = true;
+
+    // Display link
+    g_ticker = [ACTicker new];
+    g_link = [CADisplayLink displayLinkWithTarget:g_ticker selector:@selector(tick:)];
+    g_link.preferredFramesPerSecond = 60;
+    [g_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+
+    ACLog(@"=== ACscript v11 overlay ready ===");
     ACinstallMetalHook();
 }
 
@@ -920,7 +826,8 @@ __attribute__((constructor))
 static void ACInit(void) {
     @autoreleasepool {
         AC_loadSettings();
-        NSLog(@"[AC] =============== ACscript v10.0 init ===============");
+        _dyld_register_func_for_add_image(AConImageAdd);
+        NSLog(@"[AC] =============== ACscript v11 init ===============");
         dispatch_async(dispatch_get_main_queue(), ^{
             __block NSTimer* t = nil;
             t = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
