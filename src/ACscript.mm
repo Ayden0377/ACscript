@@ -129,7 +129,7 @@ static void ACLog(NSString* fmt, ...) {
     dispatch_once(&once, ^{ g_log_lock = [NSLock new]; g_log_lines = [NSMutableArray array]; });
     [g_log_lock lock];
     [g_log_lines addObject:m];
-    while (g_log_lines.count > 40) [g_log_lines removeObjectAtIndex:0];
+    while (g_log_lines.count > 300) [g_log_lines removeObjectAtIndex:0];
     [g_log_lock unlock];
     NSLog(@"[AC] %@", m);
 }
@@ -167,14 +167,25 @@ static void ACtryResolveSymbols(void) {
     ACLog(@"JPH::Body::GetCoMPos      = %p", g_jph_body_get_pos);
 }
 
+static void AC_installVkHooks(void);  // fwd
+
 static void AConImageAdd(const struct mach_header* mh, intptr_t slide) {
     Dl_info info;
     if (!dladdr((const void*)mh, &info)) return;
     const char* n = info.dli_fname;
     if (!n) return;
     // Log all non-system, non-cache images so we see what the game bundles
-    if (!strstr(n, "/System/") && !strstr(n, "/usr/lib/") && !strstr(n, "libACscript")) {
+    bool is_system = strstr(n, "/System/") || strstr(n, "/usr/lib/");
+    if (!is_system && !strstr(n, "libACscript")) {
         ACLog(@"image: %s", n);
+    }
+    // Any newly-loaded image can carry a lazy binding to vkCmd*, so re-rebind.
+    // fishhook is idempotent — safe to call repeatedly.
+    static std::atomic<int> rebind_round{0};
+    if (strstr(n, "MoltenVK") || strstr(n, "vulkan") || strstr(n, "libMVK")) {
+        ACLog(@"MoltenVK loaded: %s -- re-binding vk hooks", n);
+        AC_installVkHooks();
+        rebind_round.fetch_add(1);
     }
 }
 
