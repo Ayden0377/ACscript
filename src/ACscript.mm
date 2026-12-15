@@ -829,6 +829,25 @@ static void ACInit(void) {
         _dyld_register_func_for_add_image(AConImageAdd);
         NSLog(@"[AC] =============== ACscript v11 init ===============");
         dispatch_async(dispatch_get_main_queue(), ^{
+            // Boot proof-of-life: a visible toast so you KNOW the dylib was loaded.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIScene* s = [[UIApplication sharedApplication].connectedScenes anyObject];
+                UIWindowScene* ws = [s isKindOfClass:[UIWindowScene class]] ? (UIWindowScene*)s : nil;
+                UIWindow* keyWin = nil;
+                for (UIWindow* w in ws.windows) { if (w.isKeyWindow) { keyWin = w; break; } }
+                if (!keyWin && ws.windows.count) keyWin = ws.windows.firstObject;
+                UIViewController* vc = keyWin.rootViewController;
+                while (vc.presentedViewController) vc = vc.presentedViewController;
+                if (!vc) return;
+                UIAlertController* a = [UIAlertController
+                    alertControllerWithTitle:@"ACscript v11"
+                    message:@"Dylib loaded — built by Olivia\nhttps://discord.gg/ojailbreaks"
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [vc presentViewController:a animated:YES completion:nil];
+                NSLog(@"[AC] boot alert presented");
+            });
             __block NSTimer* t = nil;
             t = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
                 if (g_win) { [timer invalidate]; return; }
