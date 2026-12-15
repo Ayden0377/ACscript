@@ -108,6 +108,7 @@ jobs:
             -stdlib=libc++ \
             -fuse-ld=lld \
             -I src/imgui \
+            -I src/fishhook \
             -install_name "@executable_path/Frameworks/libACscript.dylib" \
             -framework Foundation \
             -framework UIKit \
@@ -119,6 +120,7 @@ jobs:
             src/imgui/imgui_widgets.cpp \
             src/imgui/imgui_tables.cpp \
             src/imgui/imgui_impl_metal.mm \
+            src/fishhook/fishhook.c \
             src/ACscript.mm \
             -o build/libACscript.dylib 2>&1 | tee build/compile.log | tail -80
           test -f build/libACscript.dylib || { echo "=== LAST 60 LINES OF COMPILE LOG ==="; tail -60 build/compile.log; exit 1; }

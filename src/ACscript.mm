@@ -208,7 +208,7 @@ static void ACBindMainBinary(void) {
 }
 
 // ============================================================
-// METAL HOOK — swizzle setVertexBytes / setFragmentBytes to capture matrices
+// MATRIX CAPTURE — shared by Metal swizzle AND vk fishhook
 // ============================================================
 struct ACMat { float m[16]; NSUInteger idx; int kind; };
 
@@ -226,6 +226,62 @@ static std::atomic<bool> g_have_proj{false};
 static inline bool isAffine(const float* m) {
     return fabsf(m[3]) < 0.001f && fabsf(m[7]) < 0.001f &&
            fabsf(m[11]) < 0.001f && fabsf(m[15] - 1.0f) < 0.001f;
+}
+
+static inline bool isProj(const float* m) {
+    return fabsf(m[15]) < 0.001f &&
+           (fabsf(m[14]) > 1e-5f || fabsf(m[10]) > 1e-5f);
+}
+
+// ============================================================
+// VK HOOK (via fishhook) — FiveCity ships MoltenVK, so Vulkan calls
+// are where the real matrices live. vkCmdPushConstants typically
+// carries one or more mat4s (view, proj, mvp).
+// ============================================================
+#include "fishhook.h"
+
+typedef void* VkCommandBuffer;
+typedef void* VkPipelineLayout;
+typedef uint32_t VkShaderStageFlags;
+typedef void (*vkCmdPushConstants_t)(VkCommandBuffer, VkPipelineLayout,
+                                     VkShaderStageFlags, uint32_t, uint32_t, const void*);
+
+static vkCmdPushConstants_t g_orig_vkPushConstants = NULL;
+static std::atomic<int> g_pc_calls{0};
+static std::atomic<int> g_pc_mat_hits{0};
+
+static void AC_vkCmdPushConstants_hook(VkCommandBuffer cb, VkPipelineLayout pl,
+                                       VkShaderStageFlags st, uint32_t off,
+                                       uint32_t sz, const void* v) {
+    g_pc_calls.fetch_add(1);
+    if (v && g_mats_capture.load() && !g_in_our_render.load() &&
+        sz >= 64 && sz <= 256 && (sz % 16) == 0) {
+        const float* f = (const float*)v;
+        int n = (int)(sz / 64);
+        for (int i = 0; i < n && i < 4; i++) {
+            const float* m = f + i * 16;
+            if (isAffine(m)) {
+                memcpy(g_view_mat, m, sizeof(g_view_mat));
+                g_have_view.store(true);
+                g_pc_mat_hits.fetch_add(1);
+            } else if (isProj(m)) {
+                memcpy(g_proj_mat, m, sizeof(g_proj_mat));
+                g_have_proj.store(true);
+                g_pc_mat_hits.fetch_add(1);
+            }
+        }
+    }
+    if (g_orig_vkPushConstants) g_orig_vkPushConstants(cb, pl, st, off, sz, v);
+}
+
+static void AC_installVkHooks(void) {
+    struct rebinding r[] = {
+        { "vkCmdPushConstants",
+          (void*)AC_vkCmdPushConstants_hook,
+          (void**)&g_orig_vkPushConstants },
+    };
+    int ret = rebind_symbols(r, sizeof(r)/sizeof(r[0]));
+    ACLog(@"fishhook vkCmdPushConstants: ret=%d orig=%p", ret, g_orig_vkPushConstants);
 }
 static inline bool isProjection(const float* m) {
     return fabsf(m[15]) < 0.01f && (fabsf(fabsf(m[11]) - 1.0f) < 0.01f);
@@ -567,12 +623,12 @@ static void drawMenu(void) {
     // Persistent debug bar — always visible, so you don't have to hunt for the log.
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.95f, 0.75f, 1.0f));
-        ImGui::Text("DEBUG  FC:%s  view:%s  proj:%s  JPH:%s  logs:%d",
+        ImGui::Text("DEBUG  FC:%s  view:%s  proj:%s  JPH:%s  vkPC:%d/%d",
                     g_fc_found.load() ? "Y" : "N",
                     g_have_view.load() ? "Y" : "N",
                     g_have_proj.load() ? "Y" : "N",
                     (g_jph_update || g_jph_body_get_pos) ? "Y" : "N",
-                    (int)g_log_lines.count);
+                    g_pc_mat_hits.load(), g_pc_calls.load());
         ImGui::PopStyleColor();
         ImGui::Separator();
     }
@@ -853,6 +909,7 @@ static void ACInit(void) {
     @autoreleasepool {
         AC_loadSettings();
         ACBindMainBinary();
+        AC_installVkHooks();
         _dyld_register_func_for_add_image(AConImageAdd);
         NSLog(@"[AC] =============== ACscript v11 init ===============");
         dispatch_async(dispatch_get_main_queue(), ^{
