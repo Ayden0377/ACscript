@@ -76,6 +76,15 @@ jobs:
              imgui-src/backends/imgui_impl_metal.mm \
              src/imgui/
 
+      - name: Inspect SDK layout (debug)
+        run: |
+          echo "=== Top level ==="
+          ls -la iPhoneOS.sdk | head -20
+          echo "=== Frameworks locations ==="
+          find iPhoneOS.sdk -maxdepth 4 -name "Foundation.framework" -o -name "UIKit.framework" -o -name "Metal.framework" 2>/dev/null | head -10
+          echo "=== usr/include present? ==="
+          ls iPhoneOS.sdk/usr/include 2>/dev/null | head -5 || echo "NO usr/include"
+
       - name: Compile dylib (linux -> arm64 iOS)
         run: |
           mkdir -p build
@@ -102,7 +111,9 @@ jobs:
             src/imgui/imgui_tables.cpp \
             src/imgui/imgui_impl_metal.mm \
             src/ACscript.mm \
-            -o build/libACscript.dylib
+            -o build/libACscript.dylib 2>&1 | tee build/compile.log | tail -80
+          # Always exit based on clang's status (tee eats exit code)
+          test -f build/libACscript.dylib || { echo "=== LAST 60 LINES OF COMPILE LOG ==="; tail -60 build/compile.log; exit 1; }
 
       - name: Fake-sign
         run: ldid -S build/libACscript.dylib
