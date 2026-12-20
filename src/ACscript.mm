@@ -219,6 +219,61 @@ static void ACBindMainBinary(void) {
 }
 
 // ============================================================
+// W2C HOOK — patch __DATA_CONST vtable slot of W2C handler objects.
+// Binary is pure arm64 (no PAC), so plain function-pointer write works.
+// Vtable layout per W2C (Itanium ABI, 7 slots, 8 bytes each):
+//   +0x00 complete dtor, +0x08 deleting dtor, +0x10 clone,
+//   +0x18..+0x28 minor methods, +0x30 operator() (invoke)
+// ============================================================
+typedef void (*W2CInvokeFn)(void* self, const void* args);
+
+static std::atomic<uint32_t> g_w2c_relplayer_hits{0};
+static W2CInvokeFn g_orig_w2c_relplayer = nullptr;
+
+static void HookedW2C_CameraRelativePlayer(void* self, const void* args) {
+    g_w2c_relplayer_hits.fetch_add(1);
+    // Log first 20 hits only (ring buffer would flood).
+    uint32_t n = g_w2c_relplayer_hits.load();
+    if (n <= 20 && args) {
+        const uint64_t* a = (const uint64_t*)args;
+        ACLog(@"W2C:Cam:RelPlayer #%u self=%p args[0]=0x%llx [1]=0x%llx [2]=0x%llx",
+              n, self, (unsigned long long)a[0],
+              (unsigned long long)a[1], (unsigned long long)a[2]);
+    }
+    if (g_orig_w2c_relplayer) g_orig_w2c_relplayer(self, args);
+}
+
+// Patch one function-pointer slot in __DATA_CONST.
+// slot_va = preferred vmaddr (as read from static analysis).
+static bool ACPatchW2CSlot(uintptr_t slot_va, void* new_fn, void** out_orig) {
+    if (!g_fc_found.load()) { ACLog(@"W2C patch: main not pinned"); return false; }
+    uintptr_t rt = slot_va + g_fc_slide;
+    size_t ps = (size_t)vm_page_size;
+    uintptr_t page = rt & ~((uintptr_t)ps - 1);
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, ps,
+                                   FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        ACLog(@"W2C vm_protect(W) kr=%d slot=0x%lx", (int)kr, (unsigned long)rt);
+        return false;
+    }
+    *out_orig = *(void**)rt;
+    *(void**)rt = new_fn;
+    vm_protect(mach_task_self(), (vm_address_t)page, ps, FALSE, VM_PROT_READ);
+    ACLog(@"W2C hook installed slot=0x%lx orig=%p", (unsigned long)rt, *out_orig);
+    return true;
+}
+
+static void ACInstallW2CHooks(void) {
+    // W2C:Camera:RelativePlayer vtable @ 0x101924838, invoke slot = +0x30
+    void* orig = nullptr;
+    if (ACPatchW2CSlot(0x101924838 + 0x30,
+                       (void*)HookedW2C_CameraRelativePlayer, &orig)) {
+        g_orig_w2c_relplayer = (W2CInvokeFn)orig;
+    }
+}
+
+// ============================================================
 // MATRIX CAPTURE — shared by Metal swizzle AND vk fishhook
 // ============================================================
 struct ACMat { float m[16]; NSUInteger idx; int kind; };
@@ -712,12 +767,13 @@ static void drawMenu(void) {
     // Persistent debug bar — always visible, so you don't have to hunt for the log.
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.95f, 0.75f, 1.0f));
-        ImGui::Text("DEBUG  FC:%s view:%s proj:%s vkPC:%d/%d dlsymVk:%d",
+        ImGui::Text("DEBUG  FC:%s view:%s proj:%s vkPC:%d/%d dlsymVk:%d w2cRP:%u",
                     g_fc_found.load() ? "Y" : "N",
                     g_have_view.load() ? "Y" : "N",
                     g_have_proj.load() ? "Y" : "N",
                     g_pc_mat_hits.load(), g_pc_calls.load(),
-                    g_dlsym_vk_calls.load());
+                    g_dlsym_vk_calls.load(),
+                    g_w2c_relplayer_hits.load());
         ImGui::PopStyleColor();
         ImGui::Separator();
     }
@@ -998,6 +1054,7 @@ static void ACInit(void) {
     @autoreleasepool {
         AC_loadSettings();
         ACBindMainBinary();
+        ACInstallW2CHooks();
         AC_installVkHooks();
         _dyld_register_func_for_add_image(AConImageAdd);
         NSLog(@"[AC] =============== ACscript v11 init ===============");
